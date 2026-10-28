@@ -71,7 +71,7 @@ pub fn scale_key(host: &str, port: u16) -> String {
 }
 
 /// This PC's name, to say whose relay a follower reads.
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default()
 }
 

@@ -1,6 +1,7 @@
 //! The alerts in the running app: what feeds alerts.rs, and what is done
 //! with what it decides - the window plays the sound and shows the banner
 //! (the "alert" event), Windows shows a notification, the log keeps a line.
+//! Phones get the same happenings for their own rules (phones.rs).
 //! Also the tray icon, with "Mute alerts for an hour", and the camera motion
 //! watcher, run while an alert needs it.
 
@@ -39,18 +40,26 @@ fn settings(app: &AppHandle) -> AlertSettings {
 }
 
 fn quiet_now(s: &AlertSettings) -> bool {
+    in_quiet_hours_now(&s.quiet)
+}
+
+/// Whether these quiet hours hold now, by this PC's clock.
+pub fn in_quiet_hours_now(quiet: &alerts::Quiet) -> bool {
     let now = Local::now();
-    alerts::in_quiet_hours(&s.quiet, now.weekday().num_days_from_sunday() as u8, now.hour() * 60 + now.minute())
+    alerts::in_quiet_hours(quiet, now.weekday().num_days_from_sunday() as u8, now.hour() * 60 + now.minute())
 }
 
 /// Something happened: alert as the rules say.
 pub fn feed(app: &AppHandle, input: Input) {
     let state = app.state::<AppState>();
     let s = settings(app);
-    let fired = state.alerts.engine.lock().unwrap().handle(&s, &input, reader::now_ms(), quiet_now(&s));
+    let now = reader::now_ms();
+    let fired = state.alerts.engine.lock().unwrap().handle(&s, &input, now, quiet_now(&s));
     for f in fired {
         give(app, &f);
     }
+    // Each paired phone's own rules, on the same happenings.
+    state.phones.feed(&input, now);
 }
 
 fn give(app: &AppHandle, f: &Fired) {

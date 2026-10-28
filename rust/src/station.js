@@ -50,5 +50,6 @@ window.station = {
     test: call('alerts_test'), mute: call('alerts_mute'), status: call('alerts_status'), chooseSound: call('alerts_choose_sound'),
     soundUrl: (path) => window.station.info().then((i) => `http://127.0.0.1:${i.serverPort}/sound?path=${encodeURIComponent(path)}`)
   },
+  phones: { list: call('phones_list'), pairStart: call('phones_pair_start'), pairCancel: call('phones_pair_cancel'), remove: call('phones_remove'), onChanged: on('phones:changed') },
   updates: { onReady: on('update:ready'), install: call('update_install'), check: call('update_check'), status: call('update_status'), onStatus: on('update:status'), openReleases: call('app_open_releases') }
 };

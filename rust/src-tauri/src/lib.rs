@@ -12,6 +12,7 @@ mod camera;
 mod crash;
 mod electron_import;
 mod history;
+mod phones;
 mod pipeline;
 mod plate_choice;
 mod plates;
@@ -62,6 +63,7 @@ pub(crate) struct AppState {
     pub(crate) plates: plates::PlateReader,
     updater: std::sync::Arc<updater::Updater>,
     pub(crate) alerts: alerts_app::Alerts,
+    pub(crate) phones: std::sync::Arc<phones::Hub>,
     log: Mutex<VecDeque<String>>,
 }
 
@@ -122,11 +124,13 @@ fn start_scale(app: &AppHandle) {
     }
     if !settings.enabled || settings.host.trim().is_empty() {
         let _ = app.emit("scale:status", Value::Null);
+        state.phones.status(&Value::Null);
         return;
     }
     let handle = app.clone();
     let sink = std::sync::Arc::new(move |event: ScaleEvent| match event {
         ScaleEvent::Status(status) => {
+            handle.state::<AppState>().phones.status(&status);
             let _ = handle.emit("scale:status", status);
         }
         // Not a word to the reader in here: this runs under its lock, and
@@ -233,6 +237,7 @@ fn apply_settings(app: &AppHandle) {
     }
     app.state::<AppState>().updater.settings_changed();
     alerts_app::apply(app);
+    apply_phones(app);
     // Start with Windows: a Run entry for this user, as Electron's login item.
     let start_with_windows = window["startWithWindows"].as_bool().unwrap_or(false);
     let autolaunch = app.autolaunch();
@@ -241,6 +246,30 @@ fn apply_settings(app: &AppHandle) {
         if let Err(err) = result {
             log(app, format!("could not change starting with Windows: {err}"));
         }
+    }
+}
+
+/// Listens for phones while the Phones tab says to (phones.rs).
+fn apply_phones(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let wanted = state.settings.lock().unwrap().get()["phones"]["enabled"] == true;
+    let hub = state.phones.clone();
+    match (wanted, hub.port()) {
+        (true, None) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                match hub.start(phones::PHONE_PORT).await {
+                    Ok(port) => log(&app, format!("phones: listening on port {port}, on {}", phones::local_hosts().join(", "))),
+                    Err(err) => log(&app, format!("phones: cannot listen on port {} ({err}); phones cannot connect to this PC", phones::PHONE_PORT)),
+                }
+                let _ = app.emit("phones:changed", ());
+            });
+        }
+        (false, Some(_)) => {
+            hub.stop();
+            log(app, "phones: stopped listening");
+        }
+        _ => {}
     }
 }
 
@@ -687,6 +716,26 @@ fn update_install(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn phones_list(state: State<AppState>) -> Value {
+    json!({ "listening": state.phones.port(), "phones": state.phones.phones() })
+}
+
+#[tauri::command]
+fn phones_pair_start(state: State<AppState>) -> Result<phones::Pairing, String> {
+    state.phones.pair_start()
+}
+
+#[tauri::command]
+fn phones_pair_cancel(state: State<AppState>) {
+    state.phones.pair_cancel();
+}
+
+#[tauri::command]
+fn phones_remove(state: State<AppState>, args: Option<String>) -> bool {
+    state.phones.remove(args.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
 fn log_recent(state: State<AppState>) -> Vec<String> {
     let lines = state.log.lock().unwrap();
     lines.iter().skip(lines.len().saturating_sub(200)).cloned().collect()
@@ -725,6 +774,23 @@ pub fn run() {
             let logger: camera::stream::Log = std::sync::Arc::new(move |line| log(&log_handle, line));
             let streams = camera::stream::Streams::new(logger.clone());
             let plates = plates::PlateReader::new(plates::Paths::under(&app.path().resource_dir()?), logger);
+            let (phone_log, phone_status, phone_changed) = (handle.clone(), handle.clone(), handle.clone());
+            let phones = phones::Hub::new(
+                &data_dir,
+                phones::Hooks {
+                    log: std::sync::Arc::new(move |line| log(&phone_log, line)),
+                    status: std::sync::Arc::new(move || {
+                        let status = phone_status.state::<AppState>().scale.lock().unwrap().as_ref().map(|s| s.status());
+                        serde_json::to_value(status).unwrap_or(Value::Null)
+                    }),
+                    changed: std::sync::Arc::new(move || {
+                        let _ = phone_changed.emit("phones:changed", ());
+                    }),
+                    quiet: std::sync::Arc::new(alerts_app::in_quiet_hours_now),
+                    pc: scale::share::computer_name(),
+                    version: app.package_info().version.to_string(),
+                },
+            );
             app.manage(AppState {
                 plates,
                 streams,
@@ -736,6 +802,7 @@ pub fn run() {
                 pipeline: pipeline::start(handle.clone()),
                 updater: updater::Updater::new(&handle, app.path().app_local_data_dir()?.join("updates")),
                 alerts: alerts_app::Alerts::new(),
+                phones,
                 log: Mutex::new(VecDeque::new()),
             });
             if let Some(win) = app.get_webview_window("main") {
@@ -826,7 +893,11 @@ pub fn run() {
             alerts_test,
             alerts_mute,
             alerts_status,
-            alerts_choose_sound
+            alerts_choose_sound,
+            phones_list,
+            phones_pair_start,
+            phones_pair_cancel,
+            phones_remove
         ])
         .build(tauri::generate_context!())
         .expect("error while building the station")
