@@ -98,12 +98,47 @@ pub fn parse_frame(text: &str) -> Option<Reading> {
     Some(Reading { weight, unit, gross: !NET.is_match(&flags), motion: status.contains('M'), valid: !status.contains(['O', 'I']), raw })
 }
 
+/// How wide the weight is in a frame whose indicator pads it to a fixed
+/// width: the yard's "  29220LG " is seven. None for a frame that does not
+/// start with padding, which says nothing about the width.
+fn padded_width(raw: &str) -> Option<usize> {
+    raw.starts_with(' ').then(|| WIDTH.find(raw).map(|m| m.end())).flatten()
+}
+
+/// The weight field of any frame, padding included, for comparing with the
+/// width the indicator pads to.
+fn width(raw: &str) -> Option<usize> {
+    WIDTH.find(raw).map(|m| m.end())
+}
+
+static WIDTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ +-]*\d+(?:\.\d+)?").unwrap());
+
+/// Frames in a row that must agree on a padded width before it is held to.
+const WIDTH_LEARN_FRAMES: u32 = 3;
+/// Frames in a row of another width that mean the indicator itself changed
+/// (a new one, or its format set differently): about a second of them.
+const WIDTH_RELEARN_FRAMES: u32 = 20;
+
 /// Turns a byte stream into readings, however the chunks fall. A frame ends
 /// at LF, or at the next STX for indicators that send no line ending.
+///
+/// An indicator that pads its weight to a fixed width sends every frame that
+/// wide. One that is narrower or wider lost characters on the line: a digit
+/// ("  2922LG " for 29,220), or the end of one frame and the start of the
+/// next, run together into one huge number ("  825082500LG "). Joe's PC,
+/// 2026-12-15 (#42): the readout jumped between 2,922, 29,220 and hundreds of
+/// millions. Those frames are dropped, and counted in `garbled`.
 #[derive(Debug, Default)]
 pub struct FrameSplitter {
     pending: Vec<u8>,
     resync: bool,
+    /// The padded width this indicator sends, once frames agree on it.
+    width: Option<usize>,
+    /// A width being learned or relearned, and how many frames in a row had it.
+    candidate: Option<(usize, u32)>,
+    /// Frames dropped for the wrong width, ever, and the last of them.
+    pub garbled: u64,
+    pub last_garbled: String,
 }
 
 impl FrameSplitter {
@@ -111,7 +146,44 @@ impl FrameSplitter {
     /// is the tail of "    140LG ", and reads as a weight of zero. With
     /// `resync` the first frame boundary is where reading starts.
     pub fn new(resync: bool) -> Self {
-        Self { pending: Vec::new(), resync }
+        Self { resync, ..Self::default() }
+    }
+
+    /// Whether a frame is as wide as the indicator's frames are, learning
+    /// that width from the frames themselves.
+    fn whole(&mut self, raw: &str) -> bool {
+        let Some(expected) = self.width else {
+            match (padded_width(raw), self.candidate) {
+                (Some(w), Some((c, n))) if w == c => {
+                    self.candidate = Some((w, n + 1));
+                    if n + 1 >= WIDTH_LEARN_FRAMES {
+                        self.width = Some(w);
+                        self.candidate = None;
+                    }
+                }
+                (w, _) => self.candidate = w.map(|w| (w, 1)),
+            }
+            return true;
+        };
+        let got = width(raw);
+        if got == Some(expected) {
+            self.candidate = None;
+            return true;
+        }
+        // Lost characters land anywhere, so their widths vary. The same
+        // other width for a second on end is the indicator's own.
+        match (padded_width(raw), self.candidate) {
+            (Some(w), Some((c, n))) if w == c => {
+                self.candidate = Some((w, n + 1));
+                if n + 1 >= WIDTH_RELEARN_FRAMES {
+                    self.width = Some(w);
+                    self.candidate = None;
+                    return true;
+                }
+            }
+            (w, _) => self.candidate = w.map(|w| (w, 1)),
+        }
+        false
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<Reading> {
@@ -123,7 +195,12 @@ impl FrameSplitter {
                 continue;
             }
             if let Some(reading) = parse_frame(&latin1(&frame)) {
-                readings.push(reading);
+                if self.whole(&reading.raw) {
+                    readings.push(reading);
+                } else {
+                    self.garbled += 1;
+                    self.last_garbled = reading.raw;
+                }
             }
         }
         // Nothing sensible is longer than this: a stuck line without
@@ -888,6 +965,62 @@ mod tests {
         let readings = s.feed(b"\x02  48320LGM\x02  48320LG \x02");
         assert_eq!(readings.iter().map(|r| r.motion).collect::<Vec<_>>(), [true, false]);
         assert_eq!(readings[0].raw, "  48320LGM");
+    }
+
+    fn weights(readings: &[Reading]) -> Vec<f64> {
+        readings.iter().map(|r| r.weight).collect()
+    }
+
+    #[test]
+    fn issue_42_frames_that_lost_characters_on_the_line_are_dropped() {
+        let mut s = FrameSplitter::new(false);
+        // As Joe's PC got them on 2026-12-15: a frame that lost its last
+        // digit, and one that lost its end and the next one's start.
+        let mut wire = frame(29220) + &frame(29220) + &frame(29220);
+        wire += "\x02  2922LG \r\n";
+        wire += &frame(29220);
+        wire += "\x02  292229220LG \r\n";
+        wire += &frame(29220);
+        wire += "\x02  8250";
+        wire += "82500LGM\r\n";
+        wire += &frame_with(29200, 'M', 'L', 'G');
+        let readings = s.feed(wire.as_bytes());
+        assert_eq!(weights(&readings), [29220.0, 29220.0, 29220.0, 29220.0, 29220.0, 29200.0]);
+        assert_eq!(s.garbled, 3);
+        assert_eq!(s.last_garbled, "  825082500LGM");
+    }
+
+    #[test]
+    fn a_frame_short_of_its_leading_padding_is_dropped_too_once_the_width_is_known() {
+        let mut s = FrameSplitter::new(false);
+        let readings = s.feed(format!("{}{}{}\x0229220LG \r\n{}", frame(140), frame(140), frame(140), frame(29220)).as_bytes());
+        assert_eq!(weights(&readings), [140.0, 140.0, 140.0, 29220.0]);
+    }
+
+    #[test]
+    fn frames_before_the_width_is_known_are_all_taken() {
+        let mut s = FrameSplitter::new(false);
+        let readings = s.feed(format!("{}\x02  2922LG \r\n{}", frame(29220), frame(29220)).as_bytes());
+        assert_eq!(weights(&readings), [29220.0, 2922.0, 29220.0]);
+        assert_eq!(s.garbled, 0);
+    }
+
+    #[test]
+    fn an_indicator_that_does_not_pad_its_weight_is_never_held_to_a_width() {
+        let mut s = FrameSplitter::new(false);
+        let readings = s.feed(b"140 lb\r\n140 lb\r\n140 lb\r\n9980 lb\r\n12340 lb\r\n-20 lb\r\n");
+        assert_eq!(weights(&readings), [140.0, 140.0, 140.0, 9980.0, 12340.0, -20.0]);
+    }
+
+    #[test]
+    fn an_indicator_set_to_another_width_is_followed_after_a_second() {
+        let mut s = FrameSplitter::new(false);
+        let mut wire = frame(140).repeat(5);
+        wire += &"\x02     140LG \r\n".repeat(WIDTH_RELEARN_FRAMES as usize + 5);
+        let readings = s.feed(wire.as_bytes());
+        // The first frames of the new width are dropped, then it is learned.
+        assert_eq!(readings.len(), 5 + 6);
+        assert_eq!(s.garbled, WIDTH_RELEARN_FRAMES as u64 - 1);
     }
 
     #[test]
