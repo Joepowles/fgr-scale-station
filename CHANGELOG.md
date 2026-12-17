@@ -2,6 +2,10 @@
 
 Newest first. The app shows this file on the Updates tab of its settings.
 
+## 0.2.19-beta.2
+
+- Phones: the iPhone app can show the scale's weight while it's open (the PC answers paired phones with the weight on request).
+
 ## 0.2.19-beta.1
 
 - Phones: a new Falcon Scale phone app (Android first) buzzes the moment a truck pulls onto the scale, with its own buzz and sound, and shows the camera picture. Turn it on under Settings → Phones → "Let phones connect", then "Add a phone" and scan the QR code with the app. Phones only connect while they are on this PC's network.

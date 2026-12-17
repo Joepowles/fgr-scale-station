@@ -35,6 +35,8 @@
 //! Pictures go over HTTP on the next port up (PICTURE_PORT), to a paired
 //! phone only, its token in `Authorization: Bearer …` (or `?token=…`):
 //!
+//!   GET /status     the scale's status now, as the "status" message has it
+//!                   (for an app that cannot hold a second connection)
 //!   GET /snapshot   one JPEG of the camera now (the small stream)
 //!   GET /live       the camera live: multipart/x-mixed-replace JPEGs, a few
 //!                   a second, one ffmpeg per phone watching
@@ -664,7 +666,7 @@ impl Hub {
 
 fn picture_router(hub: Arc<Hub>) -> axum::Router {
     use axum::routing::get;
-    axum::Router::new().route("/snapshot", get(snapshot)).route("/live", get(live)).with_state(hub)
+    axum::Router::new().route("/status", get(status_now)).route("/snapshot", get(snapshot)).route("/live", get(live)).with_state(hub)
 }
 
 /// The token a picture request carries, as a Bearer or `?token=`.
@@ -681,6 +683,17 @@ fn picture_request(hub: &Hub, parts: &axum::http::request::Parts) -> Result<Stri
         return Err((StatusCode::UNAUTHORIZED, "This phone is not paired with this PC."));
     }
     (hub.hooks.camera_url)().ok_or((StatusCode::NOT_FOUND, "No camera is set up on this PC."))
+}
+
+async fn status_now(axum::extract::State(hub): axum::extract::State<Arc<Hub>>, request: axum::extract::Request) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let (parts, _) = request.into_parts();
+    if token_of(&parts).and_then(|t| hub.verify(&t)).is_none() {
+        return (StatusCode::UNAUTHORIZED, "This phone is not paired with this PC.").into_response();
+    }
+    let status = (hub.hooks.status)();
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], json!({ "pc": hub.hooks.pc, "status": status }).to_string()).into_response()
 }
 
 async fn snapshot(axum::extract::State(hub): axum::extract::State<Arc<Hub>>, request: axum::extract::Request) -> axum::response::Response {
@@ -954,6 +967,8 @@ mod tests {
         assert_eq!(phone.next("welcome").await["pictures"], pictures);
 
         assert!(picture_status(pictures, "/snapshot", None).await.contains("401"));
+        assert!(picture_status(pictures, "/status", None).await.contains("401"));
+        assert!(picture_status(pictures, "/status", Some(&token)).await.contains("200"));
         assert!(picture_status(pictures, "/live", Some("not-the-token")).await.contains("401"));
         // Paired, but this PC has no camera.
         assert!(picture_status(pictures, "/snapshot", Some(&token)).await.contains("404"));
