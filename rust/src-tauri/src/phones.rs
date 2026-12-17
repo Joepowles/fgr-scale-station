@@ -15,9 +15,12 @@
 //!                {"type":"hello","token":"…","alerts":{…the Alerts tab's shape…}}
 //!                {"type":"alerts","alerts":{…}}      its rules changed
 //!                {"type":"ack","id":17}              an alert arrived
-//!                {"type":"ping"}                     at least every 10 s
+//!                {"type":"statuses","on":false}      in the background: no
+//!                                                    statuses, a beat each 15 s
+//!                {"type":"ping"}                     at least every 20 s
 //!   PC -> phone  {"type":"paired","phone":"…","token":"…"}   keep the token
-//!                {"type":"welcome","pc":"OFFICE-1","version":"0.2.8","protocol":1,"status":…}
+//!                {"type":"welcome","pc":"OFFICE-1","version":"0.2.8","protocol":1,
+//!                 "hosts":["192.168.1.20"],"pictures":47953,"status":…}
 //!                {"type":"status","status":…}        null: no scale set up
 //!                {"type":"alert","id":17,"at":…,"alert":{…}}
 //!                {"type":"pong"}
@@ -29,12 +32,22 @@
 //! goes off while the phone is briefly off the Wi-Fi goes out when it is
 //! back, within ALERT_KEPT_MS, and its rules keep running that long too.
 //!
+//! Pictures go over HTTP on the next port up (PICTURE_PORT), to a paired
+//! phone only, its token in `Authorization: Bearer …` (or `?token=…`):
+//!
+//!   GET /snapshot   one JPEG of the camera now (the small stream)
+//!   GET /live       the camera live: multipart/x-mixed-replace JPEGs, a few
+//!                   a second, one ffmpeg per phone watching
+//!
+//! The welcome names the port: `"pictures":47953`.
+//!
 //! `Hub` does all of it but the app's part, which comes in as `Hooks`, so
 //! tests drive a real connection with made-up scale events.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -50,6 +63,13 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use crate::alerts::{AlertSettings, Engine, Input, Quiet};
 
 pub const PHONE_PORT: u16 = 47952;
+/// Pictures for the phones, over HTTP, on the port after PHONE_PORT.
+pub const PICTURE_PORT: u16 = PHONE_PORT + 1;
+/// Frames a second a phone watching live is sent.
+const LIVE_FPS: f64 = 3.0;
+/// Phones watching live at once, each costing an ffmpeg.
+const LIVE_MAX: usize = 4;
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(12);
 /// Goes up when a message changes in a way an older phone app would misread.
 pub const PROTOCOL: u32 = 1;
 const DEVICES_FILE: &str = "phones.json";
@@ -60,7 +80,10 @@ const PAIR_TRIES: u32 = 5;
 const ALERT_KEPT_MS: i64 = 5 * 60_000;
 const ALERTS_KEPT: usize = 50;
 const FIRST_LINE_WAIT: Duration = Duration::from_secs(10);
-/// A phone pings every 10 s; one not heard from for this long is gone.
+/// A phone in the background, not wanting statuses, is sent one this often
+/// all the same, so it knows the link is up and pings back.
+const BACKGROUND_HEARTBEAT: Duration = Duration::from_secs(15);
+/// A phone pings at least every 20 s; one not heard from for this long is gone.
 const PHONE_SILENT: Duration = Duration::from_secs(30);
 /// The status goes out at least this often, so the phone knows the link is up
 /// when the scale is quiet.
@@ -82,6 +105,9 @@ pub struct Hooks {
     /// This PC, as the phone shows it.
     pub pc: String,
     pub version: String,
+    /// The camera's small stream, login included, for the phones' pictures:
+    /// None with no camera set up.
+    pub camera_url: Arc<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
 /// A phone paired with this PC, as phones.json keeps it.
@@ -142,6 +168,8 @@ struct Session {
     unacked: VecDeque<Unacked>,
     /// The connection now: its number, and where its lines go.
     link: Option<(u64, mpsc::Sender<String>)>,
+    /// Whether the phone wants the scale's statuses (its app is on screen).
+    statuses: Arc<AtomicBool>,
     last_seen_at: i64,
 }
 
@@ -152,6 +180,10 @@ struct Inner {
     next_alert: u64,
     next_link: u64,
     server: Option<(u16, JoinHandle<()>)>,
+    /// The picture server's port, and its task.
+    pictures: Option<(u16, JoinHandle<()>)>,
+    /// Phones watching live now.
+    watching: usize,
 }
 
 pub struct Hub {
@@ -180,6 +212,9 @@ enum Incoming {
     },
     Ack {
         id: u64,
+    },
+    Statuses {
+        on: bool,
     },
     Ping,
 }
@@ -247,6 +282,8 @@ impl Hub {
                 next_alert: now_ms().max(0) as u64,
                 next_link: 0,
                 server: None,
+                pictures: None,
+                watching: 0,
             }),
             hooks,
         })
@@ -280,14 +317,39 @@ impl Hub {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
         let port = listener.local_addr()?.port();
         let task = tauri::async_runtime::spawn(self.clone().accept(listener));
-        self.lock().server = Some((port, task));
+        // The phones can do without pictures: their alerts still come.
+        let wanted = if port == PHONE_PORT { PICTURE_PORT } else { 0 };
+        let pictures = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, wanted)).await {
+            Ok(listener) => {
+                let at = listener.local_addr().map(|a| a.port()).unwrap_or(wanted);
+                let router = picture_router(self.clone());
+                Some((at, tauri::async_runtime::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                })))
+            }
+            Err(err) => {
+                self.log(format!("phones: cannot listen on port {wanted} for pictures ({err}); phones get alerts but no camera"));
+                None
+            }
+        };
+        let mut inner = self.lock();
+        inner.server = Some((port, task));
+        inner.pictures = pictures;
         Ok(port)
+    }
+
+    /// The picture server's port, while it listens.
+    pub fn picture_port(&self) -> Option<u16> {
+        self.lock().pictures.as_ref().map(|(port, _)| *port)
     }
 
     /// Stops listening and hangs up on every phone.
     pub fn stop(&self) {
         let mut inner = self.lock();
         if let Some((_, task)) = inner.server.take() {
+            task.abort();
+        }
+        if let Some((_, task)) = inner.pictures.take() {
             task.abort();
         }
         inner.pair = None;
@@ -394,7 +456,7 @@ impl Hub {
 
     /// The phone's connection is this one now (an older one is hung up on),
     /// and it is sent the welcome and the alerts it has not acked.
-    fn attach(&self, id: &str, tx: mpsc::Sender<String>, alerts: AlertSettings, welcome: String, now: i64) -> u64 {
+    fn attach(&self, id: &str, tx: mpsc::Sender<String>, statuses: Arc<AtomicBool>, alerts: AlertSettings, welcome: String, now: i64) -> u64 {
         let mut inner = self.lock();
         inner.next_link += 1;
         let link = inner.next_link;
@@ -403,8 +465,10 @@ impl Hub {
             alerts: AlertSettings::default(),
             unacked: VecDeque::new(),
             link: None,
+            statuses: statuses.clone(),
             last_seen_at: now,
         });
+        session.statuses = statuses;
         session.alerts = alerts;
         session.last_seen_at = now;
         let _ = tx.try_send(welcome);
@@ -474,7 +538,7 @@ impl Hub {
     /// The scale's status, to every phone connected, as the window gets it.
     pub fn status(&self, status: &impl Serialize) {
         let inner = self.lock();
-        let mut links = inner.sessions.values().filter_map(|s| s.link.as_ref()).peekable();
+        let mut links = inner.sessions.values().filter(|s| s.statuses.load(Ordering::Relaxed)).filter_map(|s| s.link.as_ref()).peekable();
         if links.peek().is_none() {
             return;
         }
@@ -530,23 +594,41 @@ impl Hub {
         }
 
         let status = (self.hooks.status)();
-        let welcome = line(json!({ "type": "welcome", "pc": self.hooks.pc, "version": self.hooks.version, "protocol": PROTOCOL, "status": status }));
+        let welcome = line(json!({
+            "type": "welcome",
+            "pc": self.hooks.pc,
+            "version": self.hooks.version,
+            "protocol": PROTOCOL,
+            "hosts": local_hosts(),
+            "pictures": self.picture_port(),
+            "status": status,
+        }));
         let (tx, mut rx) = mpsc::channel::<String>(64);
         // Weak, so the hub dropping the phone's sender (it was removed, or
         // connected again) ends the writer and the connection with it.
         let pong = tx.downgrade();
-        let link = self.attach(&id, tx, alerts, welcome, now_ms());
+        let statuses = Arc::new(AtomicBool::new(true));
+        let link = self.attach(&id, tx, statuses.clone(), alerts, welcome, now_ms());
         self.log(format!("phones: {name} connected from {}", from.ip()));
 
         let status = self.hooks.status.clone();
+        let wants = statuses.clone();
         let mut writer = tokio::spawn(async move {
             let mut beat = interval(HEARTBEAT);
             beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
             beat.tick().await;
+            let mut quiet_for = Duration::ZERO;
             loop {
                 let next = tokio::select! {
-                    next = rx.recv() => match next { Some(l) => l, None => return },
-                    _ = beat.tick() => line(json!({ "type": "status", "status": status() })),
+                    next = rx.recv() => match next { Some(l) => { quiet_for = Duration::ZERO; l }, None => return },
+                    _ = beat.tick() => {
+                        quiet_for += HEARTBEAT;
+                        if !wants.load(Ordering::Relaxed) && quiet_for < BACKGROUND_HEARTBEAT {
+                            continue;
+                        }
+                        quiet_for = Duration::ZERO;
+                        line(json!({ "type": "status", "status": status() }))
+                    }
                 };
                 if !send(&mut write, &next).await {
                     return;
@@ -560,6 +642,7 @@ impl Hub {
                 match serde_json::from_str::<Incoming>(&text) {
                     Ok(Incoming::Ack { id: alert }) => self.ack(&id, alert),
                     Ok(Incoming::Alerts { alerts }) => self.set_alerts(&id, alerts_from(Some(&alerts))),
+                    Ok(Incoming::Statuses { on }) => statuses.store(on, Ordering::Relaxed),
                     Ok(Incoming::Ping) => {
                         if let Some(tx) = pong.upgrade() {
                             let _ = tx.try_send(line(json!({ "type": "pong" })));
@@ -577,6 +660,85 @@ impl Hub {
         self.detach(&id, link, now_ms());
         self.log(format!("phones: {name} disconnected"));
     }
+}
+
+fn picture_router(hub: Arc<Hub>) -> axum::Router {
+    use axum::routing::get;
+    axum::Router::new().route("/snapshot", get(snapshot)).route("/live", get(live)).with_state(hub)
+}
+
+/// The token a picture request carries, as a Bearer or `?token=`.
+fn token_of(parts: &axum::http::request::Parts) -> Option<String> {
+    let bearer = parts.headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let query = parts.uri.query().unwrap_or("").split('&').find_map(|kv| kv.strip_prefix("token="));
+    bearer.or(query).map(str::to_string)
+}
+
+/// A paired phone's request: its camera URL, or why it is refused.
+fn picture_request(hub: &Hub, parts: &axum::http::request::Parts) -> Result<String, (axum::http::StatusCode, &'static str)> {
+    use axum::http::StatusCode;
+    if token_of(parts).and_then(|t| hub.verify(&t)).is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "This phone is not paired with this PC."));
+    }
+    (hub.hooks.camera_url)().ok_or((StatusCode::NOT_FOUND, "No camera is set up on this PC."))
+}
+
+async fn snapshot(axum::extract::State(hub): axum::extract::State<Arc<Hub>>, request: axum::extract::Request) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let (parts, _) = request.into_parts();
+    let url = match picture_request(&hub, &parts) {
+        Ok(url) => url,
+        Err(refused) => return refused.into_response(),
+    };
+    match crate::camera::snapshot::capture(&url, "", "", SNAPSHOT_WAIT).await {
+        Ok(jpeg) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], jpeg).into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, err).into_response(),
+    }
+}
+
+/// One phone watching live: let go when its stream is dropped.
+struct Watching(Arc<Hub>);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.watching = inner.watching.saturating_sub(1);
+    }
+}
+
+async fn live(axum::extract::State(hub): axum::extract::State<Arc<Hub>>, request: axum::extract::Request) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    let (parts, _) = request.into_parts();
+    let url = match picture_request(&hub, &parts) {
+        Ok(url) => url,
+        Err(refused) => return refused.into_response(),
+    };
+    {
+        let mut inner = hub.lock();
+        if inner.watching >= LIVE_MAX {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Too many phones are watching this camera.").into_response();
+        }
+        inner.watching += 1;
+    }
+    let watching = Watching(hub.clone());
+    let burst = match crate::camera::burst::Burst::start(&url, LIVE_FPS) {
+        Ok(burst) => burst,
+        Err(err) => return (StatusCode::BAD_GATEWAY, err).into_response(),
+    };
+    let frames = futures_util::stream::unfold((burst, watching), |(mut burst, watching)| async move {
+        let (jpeg, _) = burst.next(SNAPSHOT_WAIT).await?;
+        let mut part = format!("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len()).into_bytes();
+        part.extend_from_slice(&jpeg);
+        part.extend_from_slice(b"\r\n");
+        Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(part)), (burst, watching)))
+    });
+    (
+        [(header::CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame"), (header::CACHE_CONTROL, "no-store")],
+        axum::body::Body::from_stream(frames),
+    )
+        .into_response()
 }
 
 /// Alerts the phone never acked, and phones gone, after ALERT_KEPT_MS.
@@ -630,6 +792,7 @@ mod tests {
                 quiet: Arc::new(|_| false),
                 pc: "OFFICE-1".into(),
                 version: "0.0.0".into(),
+                camera_url: Arc::new(|| None),
             },
         )
     }
@@ -680,6 +843,74 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    /// The status line of an HTTP GET to the picture server.
+    async fn picture_status(port: u16, path: &str, token: Option<&str>) -> String {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: pc\r\n{auth}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        timeout(Duration::from_secs(5), lines.next_line()).await.unwrap().unwrap().unwrap_or_default()
+    }
+
+    /// The next message, whatever its type.
+    async fn any_next(phone: &mut Handset) -> Value {
+        let text = timeout(Duration::from_secs(5), phone.lines.next_line()).await.unwrap().unwrap().expect("still connected");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_phone_in_the_background_gets_its_alerts_but_not_the_statuses() {
+        let dir = scratch("background");
+        let hub = hub(&dir);
+        let port = hub.start(0).await.unwrap();
+        let code = hub.pair_start().unwrap().code;
+        let mut phone = Handset::connect(port).await;
+        phone.say(json!({ "type": "pair", "code": code, "device": "Pixel", "platform": "android" })).await;
+        phone.next("paired").await;
+        let welcome = phone.next("welcome").await;
+        assert!(welcome["hosts"].is_array());
+        phone.say(json!({ "type": "alerts", "alerts": overweight() })).await;
+        phone.say(json!({ "type": "statuses", "on": false })).await;
+        phone.say(json!({ "type": "ping" })).await;
+        phone.next("pong").await; // both read by now
+
+        hub.status(&json!({ "weight": 1.0 }));
+        hub.feed(&Input::Weighed { weight: 86_000.0, unit: "lb".into() }, now_ms());
+        // Past a 2 s beat too: the alert, and no status.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        phone.say(json!({ "type": "ping" })).await;
+        assert_eq!(any_next(&mut phone).await["type"], "alert");
+        assert_eq!(any_next(&mut phone).await["type"], "pong");
+
+        phone.say(json!({ "type": "statuses", "on": true })).await;
+        phone.say(json!({ "type": "ping" })).await;
+        phone.next("pong").await;
+        hub.status(&json!({ "weight": 2.0 }));
+        assert_eq!(phone.next("status").await["status"]["weight"], 2.0);
+        hub.stop();
+    }
+
+    #[tokio::test]
+    async fn pictures_are_for_paired_phones_only() {
+        let dir = scratch("pictures");
+        let hub = hub(&dir);
+        let port = hub.start(0).await.unwrap();
+        let pictures = hub.picture_port().expect("pictures served");
+        let code = hub.pair_start().unwrap().code;
+        let mut phone = Handset::connect(port).await;
+        phone.say(json!({ "type": "pair", "code": code, "device": "Pixel", "platform": "android" })).await;
+        let token = phone.next("paired").await["token"].as_str().unwrap().to_string();
+        assert_eq!(phone.next("welcome").await["pictures"], pictures);
+
+        assert!(picture_status(pictures, "/snapshot", None).await.contains("401"));
+        assert!(picture_status(pictures, "/live", Some("not-the-token")).await.contains("401"));
+        // Paired, but this PC has no camera.
+        assert!(picture_status(pictures, "/snapshot", Some(&token)).await.contains("404"));
+        assert!(picture_status(pictures, &format!("/live?token={token}"), None).await.contains("404"));
+        hub.stop();
+        assert_eq!(hub.picture_port(), None);
     }
 
     #[test]
@@ -795,7 +1026,7 @@ mod tests {
         let code = hub.lock().pair.as_ref().unwrap().code.clone();
         let (id, _) = hub.pair(&code, "Phone", "", now_ms()).unwrap();
         let (tx, _rx) = mpsc::channel(64);
-        let link = hub.attach(&id, tx, alerts_from(Some(&overweight())), "{}".into(), 0);
+        let link = hub.attach(&id, tx, Arc::new(AtomicBool::new(true)), alerts_from(Some(&overweight())), "{}".into(), 0);
         hub.detach(&id, link, 0);
         hub.feed(&Input::Weighed { weight: 90_000.0, unit: "lb".into() }, 1_000);
         assert_eq!(hub.lock().sessions[&id].unacked.len(), 1);

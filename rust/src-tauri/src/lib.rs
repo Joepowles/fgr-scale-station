@@ -858,7 +858,7 @@ pub fn run() {
             let logger: camera::stream::Log = std::sync::Arc::new(move |line| log(&log_handle, line));
             let streams = camera::stream::Streams::new(logger.clone());
             let plates = plates::PlateReader::new(plates::Paths::under(&app.path().resource_dir()?), logger);
-            let (phone_log, phone_status, phone_changed) = (handle.clone(), handle.clone(), handle.clone());
+            let (phone_log, phone_status, phone_changed, phone_camera) = (handle.clone(), handle.clone(), handle.clone(), handle.clone());
             let phones = phones::Hub::new(
                 &data_dir,
                 phones::Hooks {
@@ -873,6 +873,10 @@ pub fn run() {
                     quiet: std::sync::Arc::new(alerts_app::in_quiet_hours_now),
                     pc: scale::share::computer_name(),
                     version: app.package_info().version.to_string(),
+                    camera_url: std::sync::Arc::new(move || {
+                        let camera: camera::CameraSettings = phone_camera.state::<AppState>().settings.lock().unwrap().section("camera");
+                        camera.url(false)
+                    }),
                 },
             );
             app.manage(AppState {
