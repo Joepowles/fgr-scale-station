@@ -176,6 +176,10 @@ pub struct TriggerSettings {
     pub unsettled_seconds: f64,
     #[serde(deserialize_with = "lenient_number")]
     pub unsettled_tolerance: f64,
+    /// A weighed truck's reading moving by no more than this is people
+    /// getting out or onto the scale, never the truck: its weight stays.
+    #[serde(deserialize_with = "lenient_number")]
+    pub ignore_weight: f64,
 }
 
 /// A settings number the way the Electron side read it, `Number(x) || 0`:
@@ -193,7 +197,15 @@ pub fn lenient_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::
 
 impl Default for TriggerSettings {
     fn default() -> Self {
-        Self { min_weight: 5000.0, clear_weight: 1000.0, stable_seconds: 2.0, stable_tolerance: 40.0, unsettled_seconds: 20.0, unsettled_tolerance: 200.0 }
+        Self {
+            min_weight: 5000.0,
+            clear_weight: 1000.0,
+            stable_seconds: 2.0,
+            stable_tolerance: 40.0,
+            unsettled_seconds: 20.0,
+            unsettled_tolerance: 200.0,
+            ignore_weight: 500.0,
+        }
     }
 }
 
@@ -213,6 +225,9 @@ pub enum TriggerEvent {
         at: i64,
         /// Weighed without settling (see WeighingTrigger).
         estimated: bool,
+        /// Came on before the truck ahead (weighed at this) had left: the
+        /// deck never read clear between them.
+        follows: Option<f64>,
     },
     Reweighed {
         weight: f64,
@@ -220,11 +235,73 @@ pub enum TriggerEvent {
         unit: Option<Unit>,
         gross: bool,
         at: i64,
+        /// Not more of the truck: a weight inside the tolerance of the one
+        /// taken that has now held, settled, longer than it did (ms).
+        held: Option<i64>,
+    },
+    /// Settled lighter or heavier than the weight taken, but by no more
+    /// than the ignore weight: the driver getting out, or someone stepping
+    /// on to talk to him. The weight taken is kept, and no longer changes
+    /// for a weight held longer.
+    Kept {
+        weight: f64,
+        locked: f64,
+        at: i64,
     },
     Cleared {
         weight: f64,
         at: i64,
     },
+    /// The weighed truck's weight has left its band: it is moving, or
+    /// something is coming on or going off. Until the deck settles again
+    /// nothing more is put down to the truck already weighed.
+    Moving {
+        weight: f64,
+        locked: f64,
+        at: i64,
+    },
+    /// Settled again after moving, without it being a new weighing: back at
+    /// the weight it was weighed at (`same`: the truck shuffled), or lighter
+    /// with nothing having come on since (part of it is still on the deck as
+    /// it pulls off).
+    Stopped {
+        weight: f64,
+        locked: f64,
+        same: bool,
+        at: i64,
+    },
+}
+
+/// What a settle after moving amounts to (see WeighingTrigger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterMoving {
+    /// Back at the weight it was weighed at.
+    SameTruck,
+    /// Heavier, and nothing has gone off: more of the same truck came on,
+    /// or the next truck's front. Which one is decided once the heavier
+    /// weight has held as long as the weight taken did (see WeighingTrigger).
+    MoreOfIt,
+    /// Something went off (the truck before leaving), then it got heavier
+    /// again (another coming on), and settled at a weight of its own.
+    NextTruck,
+    /// Only ever lighter: the truck is pulling off and part of it is still
+    /// on the deck.
+    PartlyOff,
+}
+
+/// `locked`: the weight taken; `trough`: if something has gone off since it
+/// began to move (the reading dropped by more than `swap`), the lightest
+/// reading since; `weight`: where it has settled now. `ignore`: how far a
+/// weight may be from the one taken and still be it (people on the deck);
+/// `swap`: how far it must drop, and rise again, for one truck to have gone
+/// and another come.
+pub fn after_moving(locked: f64, trough: Option<f64>, weight: f64, ignore: f64, swap: f64) -> AfterMoving {
+    match trough {
+        _ if (weight - locked).abs() <= ignore => AfterMoving::SameTruck,
+        None if weight > locked => AfterMoving::MoreOfIt,
+        Some(trough) if weight - trough > swap => AfterMoving::NextTruck,
+        _ => AfterMoving::PartlyOff,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -243,6 +320,66 @@ struct Sample {
     weight: f64,
     motion: bool,
 }
+
+/// The weighed truck has moved; see WeighingTrigger.
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    since: i64,
+    /// The lightest reading since it began.
+    low: f64,
+    /// The heaviest it has settled at (the weight taken, to begin with).
+    high: f64,
+    /// Readings in a row more than the swap weight under `high`, since
+    /// when, and the lightest of them.
+    dip: Option<(u32, i64, f64)>,
+    /// Something went off: the lightest reading since.
+    gone: Option<f64>,
+    /// Where it last stopped partly off, so that is said once.
+    stopped: Option<f64>,
+    /// Settled heavier, nothing having gone off: that weight, and how long
+    /// the deck has read within the ignore weight of it (ms).
+    more: Option<(f64, i64)>,
+}
+
+impl Motion {
+    fn new(since: i64, weight: f64, locked: f64) -> Self {
+        Self { since, low: weight, high: locked, dip: None, gone: None, stopped: None, more: None }
+    }
+}
+
+/// Where the trigger is, for the status and the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    /// Nothing over the minimum weight on the deck.
+    Empty,
+    /// Something is coming on and has not settled yet.
+    Arriving,
+    /// Weighed, and holding its weight.
+    Weighed,
+    /// Weighed, and its weight has moved since.
+    Moving,
+}
+
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Empty => "empty",
+            Phase::Arriving => "arriving",
+            Phase::Weighed => "weighed",
+            Phase::Moving => "moving",
+        }
+    }
+}
+
+/// How long the trace of recent readings goes back, and how far apart its
+/// readings are: enough to see in a bug report what the deck did.
+const TRACE_MS: i64 = 60_000;
+const TRACE_EVERY_MS: i64 = 500;
+
+/// A truck that has stood at its weight this long is at rest, not still
+/// rolling on: weight coming on now is the next truck (see WeighingTrigger).
+pub const ROLLING_ON_MS: i64 = 15_000;
 
 /// When does a stream of readings amount to "a vehicle is on the deck"?
 ///
@@ -270,11 +407,59 @@ struct Sample {
 /// the window's middle reading, and the weighing is marked as estimated. If
 /// it settles properly later, that weight replaces it, up or down.
 ///
+/// People get out of the cab, or step onto the deck to talk to the driver:
+/// 100 to 500 lb either way (FGR, 2026-10-29). A weighed truck's reading that
+/// stays within `ignore_weight` of its weight is never the truck: the weight
+/// stays as it is, and a settle away from it inside that is `Kept`.
+///
 /// But a truck creeping on slowly can settle with only its front axle on the
-/// deck, and a tractor can settle before its trailer is on. So while the deck
-/// is loaded, a weight that settles again more than the tolerance above the
-/// one already taken is raised as a correction (`Reweighed`): the same truck,
-/// with more of it on the scale. That can happen more than once.
+/// deck, and a tractor can settle before its trailer is on. So a weight that
+/// settles more than `ignore_weight` above the one taken, with nothing having
+/// gone off, can be more of the same truck. It replaces the weight taken
+/// (`Reweighed`) once the deck has read within `ignore_weight` of it for
+/// longer than it did of the weight taken: the weight held longest wins.
+/// That can happen more than once. Except when the truck was at rest:
+/// axles come on while it is still rolling on, a few seconds after it first
+/// settled, whereas the next truck pulling on early finds it standing. If
+/// the weight taken had held `ROLLING_ON_MS` or more, the heavier weight is
+/// the next truck's front, and the truck ahead keeps its weight. Should that
+/// heavier weight hold longer still, with nothing going off, it is weighed
+/// as the next truck (`Weighed`, `follows`): the truck ahead may have rolled
+/// off as the next rolled on, the reading never dipping.
+///
+/// The first settle is not always the truck at rest: it can settle 20 lb
+/// light while it is still easing back on its brakes, then hold the true
+/// weight for a minute (FGR, 2026-10-28: 35,780 taken, 35,800 held, issue
+/// #29). So a weight inside the tolerance of the one taken that holds
+/// unchanged, settled, for longer than the weight taken did (and for at
+/// least `stable_seconds`) replaces it (`Reweighed`, `held`): the weight
+/// kept is the one the truck held longest. Until it settles lighter than
+/// that by more than the tolerance (but inside `unsettled_tolerance`, short
+/// of moving): the driver getting out of the cab. The weight is then kept
+/// as it is (`Kept`) until the deck clears or the truck moves.
+///
+/// Customers in a hurry pull on while the truck ahead is still on the deck
+/// (Hoffman, 2026-10-28), so the deck never reads clear between them. The
+/// truck weighed is held at its weight ("locked") while it stays inside
+/// `ignore_weight` of it. Once the reading leaves that band, for
+/// `CLEAR_READINGS` readings over `CLEAR_MS` (one stray frame is not
+/// movement), the truck is moving (`Moving`), and the lightest reading from
+/// then on is kept. When the deck settles again, `after_moving` decides:
+///
+/// - back within the band of the weight taken: the same truck, shuffled
+///   (`Stopped`, same);
+/// - heavier and nothing gone off: more of the same truck, or the next
+///   one's front (above);
+/// - lighter by more than the clear weight at some point (than the weight
+///   taken, or than a heavier weight it settled at since), and heavier
+///   again since by more than the clear weight: the truck ahead has gone and
+///   the next one is on: weighed afresh (`Weighed`, `follows` the one before);
+/// - only ever lighter: the truck pulling off, part of it still on
+///   (`Stopped`, not same), still moving: if it then gets heavier again,
+///   that is the next truck.
+///
+/// A next truck that never settles is weighed anyway on the same terms as
+/// one on an empty deck, its seconds counted from when the moving began.
 #[derive(Debug, Clone)]
 pub struct WeighingTrigger {
     min_weight: f64,
@@ -288,15 +473,37 @@ pub struct WeighingTrigger {
     arrived_at: Option<i64>,
     unsettled_ms: i64,
     unsettled_tolerance: f64,
+    /// People on the deck: see WeighingTrigger.
+    ignore: f64,
+    /// How long the deck has read within `ignore` of the weight taken (ms).
+    pub locked_ms: i64,
+    /// When the reading before this one came.
+    last_at: Option<i64>,
     /// The readings in a row at or under the clear weight, and when they began.
     clear_run: Option<(u32, i64)>,
+    /// The readings in a row outside the weighed truck's band.
+    off_band: Option<(u32, i64)>,
+    motion: Option<Motion>,
+    /// A swap of trucks is a drop, then a rise, of more than this.
+    swap_weight: f64,
+    /// Recent readings, TRACE_EVERY_MS apart, for the log.
+    trace: VecDeque<Sample>,
     pub settled: bool,
     pub last_weighing: Option<LastWeighing>,
+    /// The reading held unchanged while settled since the truck was
+    /// weighed, and since when.
+    run: Option<(f64, i64)>,
+    /// The longest the weight taken has held unchanged, settled (ms).
+    held_ms: i64,
+    /// Settled lighter than the weight taken: it stays as it is.
+    kept: bool,
 }
 
 impl WeighingTrigger {
     pub fn new(s: &TriggerSettings) -> Self {
         let stable_seconds = if s.stable_seconds != 0.0 { s.stable_seconds } else { 2.0 };
+        let unsettled_tolerance = s.unsettled_tolerance.max(s.stable_tolerance.max(0.0));
+        let ignore = s.ignore_weight.max(unsettled_tolerance);
         Self {
             min_weight: s.min_weight,
             clear_weight: s.clear_weight.min(s.min_weight),
@@ -307,11 +514,44 @@ impl WeighingTrigger {
             arrived: false,
             arrived_at: None,
             unsettled_ms: (s.unsettled_seconds.max(0.0) * 1000.0) as i64,
-            unsettled_tolerance: s.unsettled_tolerance.max(s.stable_tolerance.max(0.0)),
+            unsettled_tolerance,
+            ignore,
+            locked_ms: 0,
+            last_at: None,
             clear_run: None,
+            off_band: None,
+            motion: None,
+            swap_weight: s.clear_weight.min(s.min_weight).max(ignore),
+            trace: VecDeque::new(),
             settled: false,
             last_weighing: None,
+            run: None,
+            held_ms: 0,
+            kept: false,
         }
+    }
+
+    pub fn phase(&self) -> Phase {
+        match (self.armed, self.arrived, self.motion.is_some()) {
+            (false, _, true) => Phase::Moving,
+            (false, _, false) => Phase::Weighed,
+            (true, true, _) => Phase::Arriving,
+            (true, false, _) => Phase::Empty,
+        }
+    }
+
+    /// The readings over the last `seconds`, one every half second, oldest
+    /// first: "32000 31980 18040m ..." (m: the motion flag was on).
+    pub fn trace(&self, now: i64, seconds: i64) -> String {
+        let since = now - seconds * 1000;
+        let mut out = String::new();
+        for s in self.trace.iter().filter(|s| s.at >= since) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&format!("{}{}", s.weight.round(), if s.motion { "m" } else { "" }));
+        }
+        out
     }
 
     /// The settling window now: lowest and highest weight in it, whether
@@ -327,7 +567,18 @@ impl WeighingTrigger {
         if !reading.valid {
             return None;
         }
-        self.window.push_back(Sample { at, weight: reading.weight, motion: reading.motion });
+        let sample = Sample { at, weight: reading.weight, motion: reading.motion };
+        // How long this reading stands for, a gap in the feed aside.
+        let dt = self.last_at.map_or(0, |last| (at - last).clamp(0, 1000));
+        self.last_at = Some(at);
+        match self.trace.back_mut() {
+            Some(last) if at - last.at < TRACE_EVERY_MS => last.motion |= reading.motion,
+            _ => self.trace.push_back(sample),
+        }
+        while self.trace.front().is_some_and(|s| s.at < at - TRACE_MS) {
+            self.trace.pop_front();
+        }
+        self.window.push_back(sample);
         let since = at - self.stable_ms;
         while self.window.front().is_some_and(|s| s.at < since) {
             self.window.pop_front();
@@ -348,23 +599,113 @@ impl WeighingTrigger {
                 self.armed = true;
                 self.arrived = false;
                 self.arrived_at = None;
+                self.motion = None;
+                self.off_band = None;
                 return Some(TriggerEvent::Cleared { weight, at });
             }
-            if let Some(last) = self.last_weighing {
-                // Heavier: more of the truck. Any settle at all after an
-                // estimate: the real weight.
-                if settled && (weight > last.weight + self.tolerance || last.estimated) {
+            let last = self.last_weighing?;
+            if (weight - last.weight).abs() <= self.ignore {
+                self.locked_ms += dt;
+            }
+            let Some(mut motion) = self.motion else {
+                // Any settle at all after an estimate: the real weight.
+                if settled && last.estimated {
+                    self.off_band = None;
                     self.last_weighing = Some(LastWeighing { weight, unit: reading.unit, at, estimated: false });
-                    return Some(TriggerEvent::Reweighed { weight, previous: last.weight, unit: reading.unit, gross: reading.gross, at });
+                    self.taken(weight, at);
+                    return Some(TriggerEvent::Reweighed { weight, previous: last.weight, unit: reading.unit, gross: reading.gross, at, held: None });
+                }
+                if let Some(event) = self.longest_held(reading, at, last) {
+                    self.off_band = None;
+                    return Some(event);
+                }
+                // Out of its band for long enough: on the move.
+                self.off_band =
+                    if (weight - last.weight).abs() > self.ignore { Some(self.off_band.map_or((1, at), |(n, since)| (n + 1, since))) } else { None };
+                if self.off_band.is_some_and(|(n, since)| n >= CLEAR_READINGS && at - since >= CLEAR_MS) {
+                    let since = self.off_band.take().map_or(at, |(_, since)| since);
+                    self.motion = Some(Motion::new(since, weight, last.weight));
+                    self.run = None;
+                    return Some(TriggerEvent::Moving { weight, locked: last.weight, at });
+                }
+                return None;
+            };
+            let (ignore, swap) = (self.ignore, self.swap_weight);
+            motion.low = motion.low.min(weight);
+            if settled && motion.gone.is_none() {
+                motion.high = motion.high.max(weight);
+            }
+            // Something going off: well under the heaviest it settled at, for
+            // more than a stray reading.
+            match motion.gone {
+                Some(low) => motion.gone = Some(low.min(weight)),
+                None => {
+                    motion.dip = (weight < motion.high - swap).then(|| motion.dip.map_or((1, at, weight), |(n, since, low)| (n + 1, since, low.min(weight))));
+                    if let Some((_, _, low)) = motion.dip.filter(|&(n, since, _)| n >= CLEAR_READINGS && at - since >= CLEAR_MS) {
+                        motion.gone = Some(low);
+                        motion.more = None;
+                    }
                 }
             }
-            return None;
+            if let Some((more, held)) = motion.more {
+                if (weight - more).abs() <= ignore {
+                    motion.more = Some((more, held + dt));
+                }
+            }
+            self.motion = Some(motion);
+            if weight < self.min_weight {
+                return None;
+            }
+            // Gone off: lighter than the weight taken (the old rule, which a
+            // single low reading meets), or a dip as above.
+            let trough = [(motion.low < last.weight - swap).then_some(motion.low), motion.gone].into_iter().flatten().reduce(f64::min);
+            let mut verdict = settled.then(|| (after_moving(last.weight, trough, weight, ignore, swap), weight, false));
+            // The next truck, never settling: weighed anyway, as on an empty deck.
+            let waited = self.unsettled_ms > 0 && at - motion.since >= self.unsettled_ms;
+            if verdict.is_none() && waited && spans_window && (max - min) <= self.unsettled_tolerance {
+                let middle = self.middle();
+                if after_moving(last.weight, trough, middle, ignore, swap) == AfterMoving::NextTruck {
+                    verdict = Some((AfterMoving::NextTruck, middle, true));
+                }
+            }
+            let Some((kind, weight, estimated)) = verdict else {
+                return self.more_held(reading, at, last);
+            };
+            let locked = last.weight;
+            return match kind {
+                AfterMoving::SameTruck => {
+                    self.motion = None;
+                    Some(TriggerEvent::Stopped { weight, locked, same: true, at })
+                }
+                AfterMoving::MoreOfIt => {
+                    if !motion.more.is_some_and(|(more, _)| (weight - more).abs() <= ignore) {
+                        self.motion = Some(Motion { more: Some((weight, self.stable_ms)), ..motion });
+                    }
+                    self.more_held(reading, at, last)
+                }
+                AfterMoving::NextTruck => {
+                    self.motion = None;
+                    self.last_weighing = Some(LastWeighing { weight, unit: reading.unit, at, estimated });
+                    self.taken(weight, at);
+                    self.locked_ms = self.stable_ms;
+                    Some(TriggerEvent::Weighed { weight, unit: reading.unit, gross: reading.gross, at, estimated, follows: Some(locked) })
+                }
+                AfterMoving::PartlyOff => {
+                    if motion.stopped.is_some_and(|w| (w - weight).abs() <= ignore) {
+                        return None; // said already
+                    }
+                    self.motion = Some(Motion { stopped: Some(weight), ..motion });
+                    Some(TriggerEvent::Stopped { weight, locked, same: false, at })
+                }
+            };
         }
         if settled && weight >= self.min_weight {
             self.armed = false;
             self.arrived = true;
             self.last_weighing = Some(LastWeighing { weight, unit: reading.unit, at, estimated: false });
-            return Some(TriggerEvent::Weighed { weight, unit: reading.unit, gross: reading.gross, at, estimated: false });
+            self.taken(weight, at);
+            self.locked_ms = self.stable_ms;
+            return Some(TriggerEvent::Weighed { weight, unit: reading.unit, gross: reading.gross, at, estimated: false, follows: None });
         }
         if !self.arrived && weight >= self.min_weight {
             self.arrived = true;
@@ -374,12 +715,12 @@ impl WeighingTrigger {
         // On the deck long enough without settling: weighed anyway if steady enough.
         let waited = self.arrived_at.is_some_and(|since| self.unsettled_ms > 0 && at - since >= self.unsettled_ms);
         if waited && spans_window && weight >= self.min_weight && (max - min) <= self.unsettled_tolerance {
-            let mut weights: Vec<f64> = self.window.iter().map(|s| s.weight).collect();
-            weights.sort_by(f64::total_cmp);
-            let middle = weights[weights.len() / 2];
+            let middle = self.middle();
             self.armed = false;
             self.last_weighing = Some(LastWeighing { weight: middle, unit: reading.unit, at, estimated: true });
-            return Some(TriggerEvent::Weighed { weight: middle, unit: reading.unit, gross: reading.gross, at, estimated: true });
+            self.taken(middle, at);
+            self.locked_ms = self.stable_ms;
+            return Some(TriggerEvent::Weighed { weight: middle, unit: reading.unit, gross: reading.gross, at, estimated: true, follows: None });
         }
         // A truck that came on and backed off again without settling.
         if self.arrived && deck_clear {
@@ -388,6 +729,77 @@ impl WeighingTrigger {
             return Some(TriggerEvent::Cleared { weight, at });
         }
         None
+    }
+
+    /// A weight has just been taken: what it holds is counted from here.
+    fn taken(&mut self, weight: f64, at: i64) {
+        self.run = Some((weight, at));
+        self.held_ms = 0;
+        self.kept = false;
+    }
+
+    /// Settled heavier, nothing having gone off, and held longer than the
+    /// weight taken: more of the truck, or the next truck once the one
+    /// ahead was at rest (see WeighingTrigger).
+    fn more_held(&mut self, reading: &Reading, at: i64, last: LastWeighing) -> Option<TriggerEvent> {
+        let (weight, held) = self.motion?.more?;
+        if held <= self.locked_ms.max(self.stable_ms) {
+            return None;
+        }
+        let at_rest = self.locked_ms >= ROLLING_ON_MS;
+        self.motion = None;
+        self.last_weighing = Some(LastWeighing { weight, unit: reading.unit, at, estimated: false });
+        self.taken(weight, at);
+        self.locked_ms = held;
+        Some(if at_rest {
+            TriggerEvent::Weighed { weight, unit: reading.unit, gross: reading.gross, at, estimated: false, follows: Some(last.weight) }
+        } else {
+            TriggerEvent::Reweighed { weight, previous: last.weight, unit: reading.unit, gross: reading.gross, at, held: None }
+        })
+    }
+
+    /// The weighed truck settling again inside the tolerance of its weight:
+    /// the weight it holds longest is the one kept, until it settles
+    /// lighter or heavier, people on the deck (see WeighingTrigger).
+    fn longest_held(&mut self, reading: &Reading, at: i64, last: LastWeighing) -> Option<TriggerEvent> {
+        let weight = reading.weight;
+        if !self.settled || self.kept {
+            self.run = None;
+            return None;
+        }
+        if (weight - last.weight).abs() > self.tolerance {
+            // Further off than people is the truck moving, not this.
+            if (weight - last.weight).abs() > self.ignore {
+                self.run = None;
+                return None;
+            }
+            self.kept = true;
+            self.run = None;
+            return Some(TriggerEvent::Kept { weight, locked: last.weight, at });
+        }
+        let since = match self.run {
+            Some((w, since)) if w == weight => since,
+            _ => at,
+        };
+        self.run = Some((weight, since));
+        let held = at - since;
+        if weight == last.weight {
+            self.held_ms = self.held_ms.max(held);
+            return None;
+        }
+        if held < self.stable_ms || held <= self.held_ms {
+            return None;
+        }
+        self.held_ms = held;
+        self.last_weighing = Some(LastWeighing { weight, unit: reading.unit, at, estimated: false });
+        Some(TriggerEvent::Reweighed { weight, previous: last.weight, unit: reading.unit, gross: reading.gross, at, held: Some(held) })
+    }
+
+    /// The middle reading of the settling window.
+    fn middle(&self) -> f64 {
+        let mut weights: Vec<f64> = self.window.iter().map(|s| s.weight).collect();
+        weights.sort_by(f64::total_cmp);
+        weights.get(weights.len() / 2).copied().unwrap_or_default()
     }
 }
 
@@ -495,7 +907,15 @@ mod tests {
 
     impl Rig {
         fn new(min_weight: f64, stable_seconds: f64, start: i64) -> Self {
-            let settings = TriggerSettings { min_weight, clear_weight: 1000.0, stable_seconds, stable_tolerance: 40.0, unsettled_seconds: 0.0, unsettled_tolerance: 200.0 };
+            let settings = TriggerSettings {
+                min_weight,
+                clear_weight: 1000.0,
+                stable_seconds,
+                stable_tolerance: 40.0,
+                unsettled_seconds: 0.0,
+                unsettled_tolerance: 200.0,
+                ignore_weight: 500.0,
+            };
             Self { trigger: WeighingTrigger::new(&settings), now: start, events: Vec::new() }
         }
         fn feed(&mut self, weight: f64, motion: bool) {
@@ -510,9 +930,10 @@ mod tests {
                 self.feed(weight(i), motion);
             }
         }
-        /// The events, less Arrived (see every_event).
+        /// The events that weigh or clear: less Arrived, and less Moving
+        /// and Stopped, which only say what the truck is doing (see every_event).
         fn kinds(&self) -> Vec<&'static str> {
-            self.every_event().into_iter().filter(|k| *k != "arrived").collect()
+            self.every_event().into_iter().filter(|k| !matches!(*k, "arrived" | "moving" | "stopped" | "stopped same" | "kept")).collect()
         }
         fn every_event(&self) -> Vec<&'static str> {
             self.events
@@ -521,19 +942,32 @@ mod tests {
                     TriggerEvent::Arrived { .. } => "arrived",
                     TriggerEvent::Weighed { .. } => "weighed",
                     TriggerEvent::Reweighed { .. } => "reweighed",
+                    TriggerEvent::Kept { .. } => "kept",
                     TriggerEvent::Cleared { .. } => "cleared",
+                    TriggerEvent::Moving { .. } => "moving",
+                    TriggerEvent::Stopped { same: true, .. } => "stopped same",
+                    TriggerEvent::Stopped { same: false, .. } => "stopped",
                 })
                 .collect()
         }
+        /// The events kinds() lists.
+        fn weighings(&self) -> Vec<&TriggerEvent> {
+            self.events.iter().filter(|e| matches!(e, TriggerEvent::Weighed { .. } | TriggerEvent::Reweighed { .. } | TriggerEvent::Cleared { .. })).collect()
+        }
         fn weight_of(&self, i: usize) -> f64 {
-            let events: Vec<&TriggerEvent> = self.events.iter().filter(|e| !matches!(e, TriggerEvent::Arrived { .. })).collect();
-            match *events[i] {
-                TriggerEvent::Arrived { .. } => unreachable!(),
+            match *self.weighings()[i] {
                 TriggerEvent::Weighed { weight, .. } | TriggerEvent::Reweighed { weight, .. } | TriggerEvent::Cleared { weight, .. } => weight,
+                _ => unreachable!(),
+            }
+        }
+        fn follows_of(&self, i: usize) -> Option<f64> {
+            match *self.weighings()[i] {
+                TriggerEvent::Weighed { follows, .. } => follows,
+                _ => panic!("event {i} is not a weighing"),
             }
         }
         fn previous_of(&self, i: usize) -> f64 {
-            let events: Vec<&TriggerEvent> = self.events.iter().filter(|e| !matches!(e, TriggerEvent::Arrived { .. })).collect();
+            let events = self.weighings();
             match *events[i] {
                 TriggerEvent::Reweighed { previous, .. } => previous,
                 _ => panic!("event {i} is not a reweigh"),
@@ -694,14 +1128,14 @@ mod tests {
         t.feed_n(20, |i| 4760.0 + i as f64 * 20.0, false); // a slow creep
         t.feed_n(20, |i| 10000.0 + i as f64 * 1500.0, true); // rolling the rest of the way on
         t.feed_n(50, |i| 38200.0 + (i % 3) as f64 * 10.0, false); // the whole tractor, steady
+        assert_eq!(t.kinds(), ["weighed"]); // not yet held as long as the front axle was
+        t.feed_n(60, |i| 38200.0 + (i % 3) as f64 * 10.0, false);
         assert_eq!(t.kinds(), ["weighed", "reweighed"]);
         assert_eq!(t.previous_of(1), t.weight_of(0));
         assert!(t.weight_of(1) >= 38200.0);
         assert_eq!(t.trigger.last_weighing.unwrap().weight, t.weight_of(1));
-        t.feed_n(60, |_| 38210.0, false); // still there: nothing more
-        assert_eq!(t.kinds().len(), 2);
         t.feed_n(20, |i| 40000.0 + i as f64 * 1000.0, true); // the trailer comes on
-        t.feed_n(50, |i| 79000.0 + (i % 2) as f64 * 20.0, false);
+        t.feed_n(200, |i| 79000.0 + (i % 2) as f64 * 20.0, false);
         assert_eq!(t.kinds(), ["weighed", "reweighed", "reweighed"]);
         assert_eq!(t.previous_of(2), t.weight_of(1));
         t.feed_n(20, |_| 60000.0, true); // part of it rolls off: a lighter settle is not a correction
@@ -710,6 +1144,96 @@ mod tests {
         t.feed_n(45, |_| 140.0, false);
         assert_eq!(t.kinds(), ["weighed", "reweighed", "reweighed", "cleared"]);
         assert_eq!(t.trigger.last_weighing.unwrap().weight, t.weight_of(2));
+    }
+
+    #[test]
+    fn people_getting_out_or_stepping_on_never_change_the_weight() {
+        // FGR, 2026-10-29: a 10,000 lb truck; the driver gets out, then one
+        // and two people come onto the deck to talk to him.
+        let mut t = Rig::new(4000.0, 2.0, 1000);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(10, |i| 1000.0 + i as f64 * 900.0, true);
+        t.feed_n(100, |_| 10_000.0, false);
+        assert_eq!(t.kinds(), ["weighed"]);
+        for weight in [9_800.0, 10_000.0, 10_180.0, 10_420.0, 10_000.0, 9_550.0, 10_350.0] {
+            t.feed_n(10, |_| (weight + 10_000.0) / 2.0, true); // stepping
+            t.feed_n(1200, |_| weight, false); // and a minute like that
+        }
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 10_000.0);
+        assert_eq!(t.trigger.phase(), Phase::Weighed);
+        assert_eq!(t.every_event().iter().filter(|k| **k == "kept").count(), 1);
+        t.feed_n(45, |_| 0.0, false);
+        assert_eq!(t.kinds(), ["weighed", "cleared"]);
+    }
+
+    #[test]
+    fn an_axle_rolling_on_that_leaves_before_it_holds_as_long_does_not_replace_the_weight() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(200, |_| 20_000.0, false); // weighed, then holds 8 s
+        t.feed_n(10, |_| 26_000.0, true);
+        t.feed_n(100, |_| 32_000.0, false); // 5 s heavier
+        t.feed_n(10, |_| 26_000.0, true);
+        t.feed_n(100, |_| 20_000.0, false); // and back
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 20_000.0);
+    }
+
+    #[test]
+    fn issue_29_the_weight_held_longest_is_kept_not_the_first_settle_or_the_driver_getting_out() {
+        let mut t = Rig::new(4000.0, 2.0, 1000);
+        t.feed_n(40, |_| 140.0, false);
+        t.feed_n(20, |i| 5740.0 + i as f64 * 1500.0, true); // rolling on
+        t.feed_n(60, |_| 35_780.0, false); // first settle, 3 s, still easing back
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.weight_of(0), 35_780.0);
+        t.feed_n(200, |_| 35_800.0, false); // then holds 35,800 for 10 s
+        assert_eq!(t.kinds(), ["weighed", "reweighed"]);
+        assert_eq!(t.weight_of(1), 35_800.0);
+        assert_eq!(t.previous_of(1), 35_780.0);
+        assert!(matches!(t.weighings()[1], TriggerEvent::Reweighed { held: Some(_), .. }));
+        t.feed_n(10, |_| 35_700.0, true); // the driver climbs down
+        t.feed_n(1200, |_| 35_640.0, false); // and the truck sits a minute without him
+        assert_eq!(t.kinds(), ["weighed", "reweighed"]);
+        assert_eq!(t.every_event().iter().filter(|k| **k == "kept").count(), 1);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 35_800.0);
+        t.feed_n(45, |_| 140.0, false);
+        assert_eq!(t.kinds(), ["weighed", "reweighed", "cleared"]);
+    }
+
+    #[test]
+    fn a_weight_held_less_long_than_the_one_taken_does_not_replace_it() {
+        let mut t = Rig::new(4000.0, 2.0, 1000);
+        t.feed_n(40, |_| 140.0, false);
+        t.feed_n(10, |i| 1000.0 + i as f64 * 3000.0, true);
+        t.feed_n(240, |_| 30_000.0, false); // weighed, then holds 10 s
+        t.feed_n(120, |_| 30_020.0, false); // 6 s a division up
+        t.feed_n(400, |_| 30_000.0, false);
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 30_000.0);
+    }
+
+    #[test]
+    fn a_reading_flickering_between_two_divisions_keeps_the_first_settle() {
+        let mut t = Rig::new(4000.0, 2.0, 1000);
+        t.feed_n(40, |_| 140.0, false);
+        t.feed_n(10, |i| 1000.0 + i as f64 * 3000.0, true);
+        t.feed_n(1200, |i| if (i / 10) % 2 == 0 { 30_000.0 } else { 30_020.0 }, false); // half a second each
+        assert_eq!(t.kinds(), ["weighed"]);
+    }
+
+    #[test]
+    fn once_the_driver_is_out_a_later_hold_does_not_change_the_weight() {
+        let mut t = Rig::new(4000.0, 2.0, 1000);
+        t.feed_n(40, |_| 140.0, false);
+        t.feed_n(10, |i| 1000.0 + i as f64 * 3000.0, true);
+        t.feed_n(60, |_| 30_000.0, false);
+        t.feed_n(100, |_| 29_860.0, false); // the driver out
+        t.feed_n(1200, |_| 29_840.0, false); // a minute, a division lighter still
+        t.feed_n(1200, |_| 29_980.0, false); // back in, a minute
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 30_000.0);
     }
 
     #[test]
@@ -734,6 +1258,193 @@ mod tests {
         assert!(!t.trigger.armed);
         t.feed_n(45, |_| 0.0, false); // the truck really leaves
         assert_eq!(t.kinds(), ["weighed", "cleared"]);
+    }
+
+    #[test]
+    fn hoffman_a_truck_pulling_on_behind_one_still_on_the_scale_is_weighed_on_its_own() {
+        // 2026-10-28: the truck ahead (no plate) was weighed; the next pulled
+        // on before the scale went back to zero.
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(10, |i| 5_000.0 + i as f64 * 2_500.0, true);
+        t.feed_n(60, |_| 32_000.0, false);
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.phase(), Phase::Weighed);
+        t.feed_n(10, |i| 32_000.0 + i as f64 * 1_200.0, true); // the next one's front wheels come on
+        assert_eq!(t.trigger.phase(), Phase::Moving);
+        t.feed_n(20, |i| 44_000.0 - i as f64 * 1_600.0, true); // the one ahead drives off
+        t.feed_n(10, |i| 12_000.0 + i as f64 * 1_550.0, true); // the next rolls the rest of the way on
+        t.feed_n(60, |_| 27_500.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!(t.weight_of(1), 27_500.0);
+        assert_eq!(t.follows_of(0), None);
+        assert_eq!(t.follows_of(1), Some(32_000.0));
+        assert_eq!(t.trigger.phase(), Phase::Weighed);
+        t.feed_n(45, |_| 0.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed", "cleared"]);
+        assert_eq!(t.trigger.phase(), Phase::Empty);
+    }
+
+    #[test]
+    fn a_heavier_truck_behind_is_weighed_on_its_own_not_taken_for_more_of_the_one_ahead() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 30_000.0, false);
+        t.feed_n(20, |i| 30_000.0 - i as f64 * 600.0, true); // driving off...
+        t.feed_n(20, |i| 18_000.0 + i as f64 * 1_700.0, true); // ...as the next comes on
+        t.feed_n(60, |_| 52_000.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (52_000.0, Some(30_000.0)));
+    }
+
+    #[test]
+    fn a_lighter_truck_nose_to_tail_without_the_deck_clearing_is_weighed() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 41_980.0, false);
+        t.feed_n(10, |_| 15_000.0, true); // driving off, never under the clear weight
+        t.feed_n(10, |_| 25_000.0, true);
+        t.feed_n(60, |_| 35_580.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (35_580.0, Some(41_980.0)));
+    }
+
+    #[test]
+    fn a_truck_that_shuffles_and_settles_back_at_its_weight_is_the_same_truck() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 40_000.0, false);
+        t.feed_n(20, |_| 28_000.0, true); // the front axle off the end for a second
+        assert_eq!(t.trigger.phase(), Phase::Moving);
+        t.feed_n(60, |i| 40_000.0 + (i % 2) as f64 * 10.0, false); // and back on
+        assert_eq!(t.every_event(), ["arrived", "weighed", "moving", "stopped same"]);
+        assert_eq!(t.trigger.phase(), Phase::Weighed);
+        t.feed_n(45, |_| 0.0, false);
+        assert_eq!(t.kinds(), ["weighed", "cleared"]);
+    }
+
+    #[test]
+    fn a_truck_stopping_part_way_off_is_not_a_new_truck() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 48_000.0, false);
+        t.feed_n(20, |i| 48_000.0 - i as f64 * 1_400.0, true);
+        t.feed_n(200, |_| 20_000.0, false); // the trailer's axles still on, waiting at the gate
+        assert_eq!(t.every_event(), ["arrived", "weighed", "moving", "stopped"]); // said once
+        t.feed_n(45, |_| 0.0, false);
+        assert_eq!(t.kinds(), ["weighed", "cleared"]);
+    }
+
+    #[test]
+    fn the_next_truck_coming_on_after_one_stopped_part_way_off_is_weighed() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 48_000.0, false);
+        t.feed_n(10, |_| 30_000.0, true);
+        t.feed_n(60, |_| 20_000.0, false); // part way off
+        t.feed_n(10, |_| 9_000.0, true); // gone, and the next coming on
+        t.feed_n(10, |_| 22_000.0, true);
+        t.feed_n(60, |_| 33_000.0, false);
+        assert_eq!(t.every_event(), ["arrived", "weighed", "moving", "stopped", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (33_000.0, Some(48_000.0)));
+    }
+
+    #[test]
+    fn the_next_trucks_front_is_not_taken_for_more_of_a_truck_at_rest() {
+        // The one ahead has stood 20 s; the next pulls its front on, waits,
+        // and comes the rest of the way on once the one ahead has gone.
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(400, |_| 32_000.0, false);
+        t.feed_n(10, |_| 38_000.0, true);
+        t.feed_n(1200, |_| 44_000.0, false); // a minute, longer than the one ahead stood
+                                             // Never the truck ahead's weight. Held that long, the scale cannot
+                                             // tell both trucks waiting from one gone as the other came on, and
+                                             // weighs it as the next truck; if the one ahead was still there, the
+                                             // next is weighed again on its own once that one has gone.
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (44_000.0, Some(32_000.0)));
+        t.feed_n(20, |i| 44_000.0 - i as f64 * 1_000.0, true);
+        t.feed_n(60, |_| 12_000.0, false);
+        t.feed_n(10, |i| 12_000.0 + i as f64 * 2_500.0, true);
+        t.feed_n(60, |_| 37_500.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed", "weighed"]);
+        assert_eq!((t.weight_of(2), t.follows_of(2)), (37_500.0, Some(44_000.0)));
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(400, |_| 32_000.0, false);
+        t.feed_n(10, |_| 38_000.0, true);
+        t.feed_n(200, |_| 44_000.0, false); // 10 s
+        assert_eq!(t.kinds(), ["weighed"]);
+        assert_eq!(t.trigger.last_weighing.unwrap().weight, 32_000.0);
+        t.feed_n(20, |i| 44_000.0 - i as f64 * 1_000.0, true); // the one ahead drives off
+        t.feed_n(10, |i| 24_000.0 + i as f64 * 1_500.0, true); // the next rolls the rest of the way on
+        t.feed_n(60, |_| 37_500.0, false); // heavier than the one ahead
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (37_500.0, Some(32_000.0)));
+    }
+
+    #[test]
+    fn the_next_truck_coming_on_as_the_one_at_rest_leaves_without_a_dip_is_weighed_on_its_own() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(400, |_| 20_000.0, false); // 20 s at rest
+        t.feed_n(40, |i| 20_000.0 + i as f64 * 400.0, true); // one off as the other comes on
+        t.feed_n(300, |_| 36_000.0, false); // 15 s: not yet as long as the one ahead stood
+        assert_eq!(t.kinds(), ["weighed"]);
+        t.feed_n(200, |_| 36_000.0, false);
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert_eq!((t.weight_of(1), t.follows_of(1)), (36_000.0, Some(20_000.0)));
+    }
+
+    #[test]
+    fn a_next_truck_that_never_settles_is_weighed_anyway() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.trigger.unsettled_ms = 20_000;
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 30_000.0, false);
+        t.feed_n(10, |_| 10_000.0, true);
+        t.feed_n(300, |i| 25_000.0 + (i % 5) as f64 * 30.0, true); // 15 s: not yet
+        assert_eq!(t.kinds(), ["weighed"]);
+        t.feed_n(200, |i| 25_000.0 + (i % 5) as f64 * 30.0, true);
+        assert_eq!(t.kinds(), ["weighed", "weighed"]);
+        assert!(matches!(t.weighings()[1], TriggerEvent::Weighed { estimated: true, follows: Some(30_000.0), .. }));
+    }
+
+    #[test]
+    fn a_weighed_truck_rocking_inside_its_band_is_not_moving() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(40, |_| 0.0, false);
+        t.feed_n(60, |_| 30_000.0, false);
+        t.feed_n(400, |i| 30_000.0 + (i % 9) as f64 * 20.0 - 80.0, true); // an idling engine, 160 lb
+        t.feed(5_000.0, false); // and a corrupted frame
+        t.feed_n(40, |_| 30_000.0, false);
+        assert_eq!(t.every_event(), ["arrived", "weighed"]);
+    }
+
+    #[test]
+    fn decides_what_a_settle_after_moving_is() {
+        let after = |gone, weight| after_moving(30_000.0, gone, weight, 500.0, 1_000.0);
+        assert_eq!(after(Some(18_000.0), 30_150.0), AfterMoving::SameTruck);
+        assert_eq!(after(None, 30_450.0), AfterMoving::SameTruck); // someone stepped on
+        assert_eq!(after(None, 29_600.0), AfterMoving::SameTruck); // two got out
+        assert_eq!(after(None, 45_000.0), AfterMoving::MoreOfIt);
+        assert_eq!(after(Some(12_000.0), 45_000.0), AfterMoving::NextTruck);
+        assert_eq!(after(Some(12_000.0), 25_000.0), AfterMoving::NextTruck);
+        assert_eq!(after(Some(20_000.0), 20_000.0), AfterMoving::PartlyOff);
+        assert_eq!(after(Some(20_000.0), 20_600.0), AfterMoving::PartlyOff); // a wobble back up is not a truck
+        assert_eq!(after(None, 28_000.0), AfterMoving::PartlyOff);
+    }
+
+    #[test]
+    fn keeps_a_trace_of_the_readings_for_the_log() {
+        let mut t = Rig::new(4000.0, 2.0, 0);
+        t.feed_n(20, |_| 0.0, false); // 1 s: two in the trace
+        t.feed_n(20, |_| 30_000.0, true);
+        assert_eq!(t.trigger.trace(t.now, 30), "0 0 30000m 30000m");
+        t.feed_n(1_400, |_| 30_000.0, false); // 70 s later, 60 s are kept
+        assert!((120..=121).contains(&t.trigger.trace(t.now, 120).split(' ').count()));
+        assert!((60..=61).contains(&t.trigger.trace(t.now, 30).split(' ').count()));
     }
 
     #[test]

@@ -56,6 +56,7 @@ fn base_defaults() -> Value {
             "stableTolerance": 40,
             "unsettledSeconds": 20,
             "unsettledTolerance": 200,
+            "ignoreWeight": 500,
             "display": "picture",
             "overlayCorner": "bottom-left",
             "stampPhoto": true,
@@ -85,7 +86,8 @@ fn base_defaults() -> Value {
             "relayUrl": "https://scale-station-reports.joepowles.workers.dev",
             "repo": "Joepowles/fgr-scale-station",
             "githubToken": "",
-            "autoReport": true
+            "autoReport": true,
+            "sendSamples": false
         },
         "meta": { "version": 4 }
     })

@@ -13,14 +13,17 @@ mod crash;
 mod electron_import;
 mod history;
 mod phones;
+mod pairing;
 mod pipeline;
 mod plate_choice;
 mod plates;
+mod samples;
 mod scale;
 mod server;
 mod settings;
 mod stamp;
 mod truck_photos;
+mod trucks;
 mod updater;
 mod window_state;
 
@@ -64,6 +67,7 @@ pub(crate) struct AppState {
     updater: std::sync::Arc<updater::Updater>,
     pub(crate) alerts: alerts_app::Alerts,
     pub(crate) phones: std::sync::Arc<phones::Hub>,
+    pub(crate) samples: samples::Samples,
     log: Mutex<VecDeque<String>>,
 }
 
@@ -150,15 +154,26 @@ fn start_scale(app: &AppHandle) {
         }
         ScaleEvent::Arrived => {
             let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Arrived);
+            samples::on_arrived(&handle);
             alerts_app::feed(&handle, alerts::Input::Arrived);
         }
         ScaleEvent::Weighed(w) => {
+            let follows = w.follows.map_or(String::new(), |f| {
+                format!(" - the next truck: it pulled on before the one weighed at {} had left", scale::frames::format_weight(f, w.unit))
+            });
             log(
                 &handle,
-                format!("weighed {} {}{}", w.weight, w.unit, if w.estimated { " (not settled: steady enough after the wait, so weighed anyway)" } else { "" }),
+                format!(
+                    "weighed {} {}{}{follows}",
+                    w.weight,
+                    w.unit,
+                    if w.estimated { " (not settled: steady enough after the wait, so weighed anyway)" } else { "" }
+                ),
             );
             let _ = handle.emit("scale:weighed", &w);
             alerts_app::feed(&handle, alerts::Input::Weighed { weight: w.weight, unit: w.unit.to_string() });
+            // A truck can settle without an arrival seen first.
+            samples::on_arrived(&handle);
             let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Weighed(w));
         }
         ScaleEvent::Reweighed(w) => {
@@ -166,10 +181,34 @@ fn start_scale(app: &AppHandle) {
             let _ = handle.emit("scale:weighed", &w);
             let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Reweighed(w));
         }
+        ScaleEvent::Moving { weight, locked, unit } => {
+            log(
+                &handle,
+                format!(
+                    "the truck weighed at {} is moving: {} now; nothing more goes on its entry until the scale settles again",
+                    scale::frames::format_weight(locked, unit),
+                    scale::frames::format_weight(weight, unit)
+                ),
+            );
+            let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Moving);
+        }
+        ScaleEvent::Stopped { weight, locked, same, unit } => {
+            let (w, l) = (scale::frames::format_weight(weight, unit), scale::frames::format_weight(locked, unit));
+            log(
+                &handle,
+                if same {
+                    format!("settled again at {w}, back at the {l} it was weighed at: the same truck")
+                } else {
+                    format!("settled at {w}, lighter than the {l} weighed and nothing came on since: part of the truck still on as it pulls off")
+                },
+            );
+            let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Stopped { weight, same });
+        }
         ScaleEvent::Note(message) => log(&handle, message),
         ScaleEvent::Cleared { .. } => {
             log(&handle, "deck clear");
             let _ = handle.state::<AppState>().pipeline.send(pipeline::Event::Cleared);
+            samples::on_cleared(&handle);
             alerts_app::feed(&handle, alerts::Input::Cleared);
         }
     });
@@ -440,6 +479,37 @@ fn history_list(state: State<AppState>, args: Option<ListArgs>) -> Vec<history::
     state.history.lock().unwrap().as_ref().map(|h| h.list(limit)).unwrap_or_default()
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct NameArgs {
+    id: String,
+    name: String,
+}
+
+/// The operator names the truck of a weighing ("Hoffman/Steve"). The name
+/// goes with its plate from then on, and can pair a truck with no plate.
+#[tauri::command]
+fn history_name(app: AppHandle, state: State<AppState>, args: Option<NameArgs>) -> Result<Option<history::Entry>, String> {
+    let args = args.unwrap_or_default();
+    let mut guard = state.history.lock().unwrap();
+    let Some(history) = guard.as_mut() else { return Ok(None) };
+    let Some(entry) = history.name(&args.id, &args.name).map_err(|e| e.to_string())? else { return Ok(None) };
+    let named = trucks::name_of(&entry).filter(|_| trucks::given(&entry));
+    log(&app, named.map_or_else(|| format!("weighing {}: name taken off", args.id), |n| format!("weighing {}: named {n}", args.id)));
+    match pairing::update(history, &args.id) {
+        Ok(Some(line)) => log(&app, format!("weighing {}: {line}", args.id)),
+        Ok(None) => {}
+        Err(err) => log(&app, format!("could not pair the weighing: {err}")),
+    }
+    Ok(history.list(usize::MAX).into_iter().find(|e| e.get("id").and_then(Value::as_str) == Some(args.id.as_str())))
+}
+
+/// The names given so far, latest first, to offer as the operator types.
+#[tauri::command]
+fn history_names(state: State<AppState>) -> Vec<String> {
+    state.history.lock().unwrap().as_ref().map(|h| h.names().to_vec()).unwrap_or_default()
+}
+
 #[tauri::command]
 fn history_stats(state: State<AppState>) -> Option<Stats> {
     state.history.lock().unwrap().as_ref().map(History::stats)
@@ -617,6 +687,14 @@ const HISTORY_WINDOW: &str = "history";
 const HISTORY_OPEN_FILE: &str = "history-window-open";
 /// The app is closing: the history window going too is not the user closing it.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counts the history window's openings, so a close that is forgotten late
+/// does not forget a window opened again since.
+static HISTORY_OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long after the history window closes the app must still be running
+/// for that to be the user closing just it. The taskbar's "Close all windows"
+/// can close it a moment before the main window, and it was then forgotten,
+/// not opening again with the app.
+const HISTORY_CLOSE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn open_history_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(HISTORY_WINDOW) {
@@ -636,11 +714,17 @@ fn open_history_window(app: &AppHandle) -> Result<(), String> {
     window_state::restore(&win, &dir, window_state::HISTORY_FILE);
     window_state::track(&win, &dir, window_state::HISTORY_FILE);
     let _ = fs::write(dir.join(HISTORY_OPEN_FILE), "");
+    let opened = HISTORY_OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     win.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { .. } = event {
-            if !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = fs::remove_file(dir.join(HISTORY_OPEN_FILE));
-            }
+            let dir = dir.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(HISTORY_CLOSE_SETTLE).await;
+                let ordering = std::sync::atomic::Ordering::SeqCst;
+                if !QUITTING.load(ordering) && HISTORY_OPENED.load(ordering) == opened {
+                    let _ = fs::remove_file(dir.join(HISTORY_OPEN_FILE));
+                }
+            });
         }
     });
     Ok(())
@@ -803,8 +887,10 @@ pub fn run() {
                 updater: updater::Updater::new(&handle, app.path().app_local_data_dir()?.join("updates")),
                 alerts: alerts_app::Alerts::new(),
                 phones,
+                samples: samples::Samples::new(&data_dir_for_window),
                 log: Mutex::new(VecDeque::new()),
             });
+            samples::start_uploader(handle.clone());
             if let Some(win) = app.get_webview_window("main") {
                 window_state::restore(&win, &data_dir_for_window, window_state::FILE);
                 window_state::track(&win, &data_dir_for_window, window_state::FILE);
@@ -875,6 +961,8 @@ pub fn run() {
             plates_read_now,
             plates_status,
             history_list,
+            history_name,
+            history_names,
             history_stats,
             history_prune,
             history_open_folder,
@@ -902,6 +990,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the station")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                // The tray's Quit, an update: the windows go with the app.
+                QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if let tauri::RunEvent::Exit = event {
                 // A downloaded update goes in as the app closes, as the
                 // Electron app's did; it is opened again next time as usual.
