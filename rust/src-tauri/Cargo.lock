@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "falcon-scale-station"
-version = "0.2.16"
+version = "0.2.17"
 dependencies = [
  "ab_glyph",
  "axum",

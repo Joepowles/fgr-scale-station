@@ -172,6 +172,7 @@ const UNSETTLED_AFTER_MS: i64 = 15_000;
 /// How far back the readings put in the log go.
 const TRACE_SECONDS: i64 = 30;
 const UNSETTLED_EVERY_MS: i64 = 30_000;
+const GARBLED_EVERY_MS: i64 = 60_000;
 
 pub struct ScaleCore {
     unit: Unit,
@@ -185,6 +186,9 @@ pub struct ScaleCore {
     /// When the truck on the deck arrived, and when its not settling was last said.
     arrived_at: Option<i64>,
     unsettled_said_at: Option<i64>,
+    /// Garbled frames already put in the log, and when the log last said so.
+    garbled_said: u64,
+    garbled_said_at: Option<i64>,
     sink: Sink,
 }
 
@@ -214,6 +218,8 @@ impl ScaleCore {
             last_chunk_at: None,
             arrived_at: None,
             unsettled_said_at: None,
+            garbled_said: 0,
+            garbled_said_at: None,
             sink,
         }
     }
@@ -252,6 +258,7 @@ impl ScaleCore {
 
     pub fn connecting(&mut self, via: Option<String>) {
         self.splitter = FrameSplitter::new(true);
+        self.garbled_said = 0;
         self.status.via = via;
     }
 
@@ -279,6 +286,7 @@ impl ScaleCore {
 
     pub fn on_data(&mut self, chunk: &[u8], now: i64) {
         let readings = self.splitter.feed(chunk);
+        self.say_if_garbled(now);
         let times = spread(self.last_chunk_at, now, readings.len());
         if !readings.is_empty() {
             self.last_chunk_at = Some(now);
@@ -376,6 +384,23 @@ impl ScaleCore {
         if !trace.is_empty() {
             (self.sink)(ScaleEvent::Note(format!("scale readings, last {TRACE_SECONDS} s, every 0.5 s (m: motion flag): {trace}")));
         }
+    }
+
+    /// Frames that lost characters on the line are dropped (see
+    /// FrameSplitter); the log says how many, at most once a minute, so a
+    /// bug report shows how bad the line is.
+    fn say_if_garbled(&mut self, now: i64) {
+        let new = self.splitter.garbled - self.garbled_said;
+        if new == 0 || self.garbled_said_at.is_some_and(|at| now - at < GARBLED_EVERY_MS) {
+            return;
+        }
+        self.garbled_said = self.splitter.garbled;
+        self.garbled_said_at = Some(now);
+        (self.sink)(ScaleEvent::Note(format!(
+            "scale: {new} garbled frame{} dropped (characters lost on the line), the last \"{}\"",
+            if new == 1 { "" } else { "s" },
+            self.splitter.last_garbled
+        )));
     }
 
     /// A truck on the deck that has not settled after UNSETTLED_AFTER_MS is
@@ -811,6 +836,39 @@ mod tests {
         }
         assert!(notes.iter().any(|n| n.starts_with("scale readings, last 30 s") && n.contains("32000 32000") && n.contains("20000")), "{notes:?}");
         assert_eq!(core.status().last_weighing.as_ref().unwrap().follows, Some(32_000.0));
+    }
+
+    // Issue #42, Joe's PC, 2026-12-15 12:14: a truck at 29,220-29,460 lb with
+    // frames that lost characters on the line. The readout showed 2,922 and
+    // 292,229,220, and the log said the truck read "2,944 lb to 294,629,460 lb".
+    #[test]
+    fn issue_42_garbled_frames_never_reach_the_readout_the_weighing_or_the_log_trace() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let sink: Sink = Arc::new(move |e| seen.lock().unwrap().push(e));
+        let mut core = ScaleCore::new(&settings(), sink, 0);
+        let mut now = 0;
+        let mut weights_shown = Vec::new();
+        for i in 0..120 {
+            let bytes = match i % 10 {
+                _ if i < 10 => frame(29460),
+                3 => b"\x02  2946LG \r\n".to_vec(),
+                7 => b"\x02  2946".iter().chain(b"29460LG \r\n").copied().collect(),
+                _ => frame(29460),
+            };
+            core.on_data(&bytes, now);
+            weights_shown.push(core.status().weight);
+            now += 100;
+        }
+        assert!(weights_shown.iter().flatten().all(|&w| w == 29460.0), "{weights_shown:?}");
+        assert_eq!(core.last_weighing().map(|w| w.weight), Some(29460.0));
+        let events = events.lock().unwrap();
+        assert!(!events.iter().any(|e| matches!(e, ScaleEvent::Unsettled { .. })));
+        let notes: Vec<&str> = events.iter().filter_map(|e| if let ScaleEvent::Note(n) = e { Some(n.as_str()) } else { None }).collect();
+        // Said once in the twelve seconds, not for every frame.
+        let garbled: Vec<_> = notes.iter().filter(|n| n.contains("garbled frame")).collect();
+        assert_eq!(garbled.len(), 1, "{notes:?}");
+        assert!(garbled[0].starts_with("scale: 1 garbled frame dropped"), "{garbled:?}");
     }
 
     #[test]
