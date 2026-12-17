@@ -43,7 +43,7 @@ export default function PhonesTab({ draft, patch }) {
       <div className="flex items-start justify-between gap-4 rounded-md border border-emerald-900 bg-emerald-950/40 p-3">
         <div>
           <h3 className="text-sm font-semibold text-emerald-200">Phones</h3>
-          <p className="text-xs text-emerald-300/80 mt-0.5">Phones with the Falcon Scale Station app show the live weight and give their own alerts while they are on this PC's network, and only then. Each phone chooses its alerts in the app.</p>
+          <p className="text-xs text-emerald-300/80 mt-0.5">Phones with the Falcon Scale app show the live weight and the camera, and buzz the moment a truck pulls onto the scale, while they are on this PC's network, and only then. Each phone chooses its alerts in the app.</p>
         </div>
         <label className="inline-flex items-center gap-2 text-sm whitespace-nowrap"><input type="checkbox" checked={!!p.enabled} onChange={(e) => patch('phones', { enabled: e.target.checked })} /> Let phones connect</label>
       </div>
@@ -65,7 +65,7 @@ export default function PhonesTab({ draft, patch }) {
           <div className="flex flex-wrap items-center gap-5 rounded-md border border-gray-700 p-4">
             <div className="bg-white rounded-md p-1 w-[220px] h-[220px]" dangerouslySetInnerHTML={{ __html: pairing.svg }} />
             <div className="space-y-2 text-sm">
-              <p className="text-gray-300">In the app on the phone, tap <b>Pair with a PC</b> and scan this code, or enter:</p>
+              <p className="text-gray-300">In the Falcon Scale app on the phone, tap <b>Scan the PC's QR code</b> and scan this, or enter:</p>
               <p className="text-3xl font-semibold tracking-[0.3em] mono text-emerald-300">{pairing.code}</p>
               <p className="text-xs text-gray-400">PC <span className="mono">{pairing.hosts.join(' or ') || '(no network)'}</span>, port <span className="mono">{pairing.port}</span></p>
               <p className="text-xs text-gray-500">The phone must be on the same network. This code works once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')} more.</p>

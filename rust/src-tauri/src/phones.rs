@@ -892,6 +892,55 @@ mod tests {
         hub.stop();
     }
 
+    /// The rules as the Android app sends them (AlertChoices.toPcRules).
+    fn android_rules() -> Value {
+        json!({
+            "enabled": true, "volume": 100, "notifications": true, "trayIcon": false,
+            "quiet": { "enabled": false },
+            "rules": [
+                { "id": "phone-arrival", "name": "Truck on the scale", "enabled": true, "kind": "weightAbove",
+                  "sound": "none", "banner": false, "notify": false, "threshold": 1000, "cooldownSeconds": 5 },
+                { "id": "phone-weighed", "name": "Truck weighed", "enabled": false, "kind": "weighed",
+                  "sound": "none", "banner": false, "notify": false, "threshold": 0, "cooldownSeconds": 0 },
+                { "id": "phone-offline", "name": "Scale not sending", "enabled": false, "kind": "scaleOffline",
+                  "sound": "none", "banner": false, "notify": false, "seconds": 60, "cooldownSeconds": 600 }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn the_android_apps_truck_alert_goes_off_once_as_a_truck_rolls_on() {
+        let dir = scratch("android");
+        let hub = hub(&dir);
+        let port = hub.start(0).await.unwrap();
+        let code = hub.pair_start().unwrap().code;
+        let mut phone = Handset::connect(port).await;
+        phone.say(json!({ "type": "pair", "code": code, "device": "Pixel", "platform": "android" })).await;
+        let token = phone.next("paired").await["token"].as_str().unwrap().to_string();
+        drop(phone);
+        until("the pairing phone to be gone", || !hub.phones()[0].connected).await;
+
+        let mut phone = Handset::connect(port).await;
+        phone.say(json!({ "type": "hello", "token": token, "alerts": android_rules() })).await;
+        phone.next("welcome").await;
+        // In a pocket: no statuses to get in the way of what is checked below.
+        phone.say(json!({ "type": "statuses", "on": false })).await;
+        let tick = |weight: f64, at: i64| Input::Tick { weight: Some(weight), scale_enabled: true, last_reading_at: Some(at), started_at: 0 };
+        let t0 = now_ms();
+        for (i, w) in [0.0, 400.0, 12_000.0, 31_000.0, 36_420.0, 36_420.0].iter().enumerate() {
+            hub.feed(&tick(*w, t0 + i as i64 * 500), t0 + i as i64 * 500);
+        }
+        let alert = phone.next("alert").await;
+        assert_eq!(alert["alert"]["ruleId"], "phone-arrival");
+        assert_eq!(alert["alert"]["name"], "Truck on the scale");
+        assert_eq!(alert["alert"]["message"], "12,000 lb on the scale");
+        phone.say(json!({ "type": "ack", "id": alert["id"] })).await;
+        phone.say(json!({ "type": "ping" })).await;
+        // Nothing more while it stays on: the pong is next.
+        assert_eq!(any_next(&mut phone).await["type"], "pong");
+        hub.stop();
+    }
+
     #[tokio::test]
     async fn pictures_are_for_paired_phones_only() {
         let dir = scratch("pictures");

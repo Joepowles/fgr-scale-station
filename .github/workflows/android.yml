@@ -1,0 +1,31 @@
+name: Android app
+
+# Builds and tests the phone app (mobile/android) when it changes, and keeps
+# the APK as an artifact for a week, to install on a phone by hand. Nothing
+# is published.
+on:
+  push:
+    branches: [mobile]
+    paths: ['mobile/android/**', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['mobile/android/**']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v5
+      - run: ./gradlew testDebugUnitTest lintDebug assembleDebug
+      - uses: actions/upload-artifact@v5
+        with:
+          name: falcon-scale-android
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 7
