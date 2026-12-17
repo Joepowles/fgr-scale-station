@@ -1,7 +1,7 @@
 {
   "name": "falcon-scale-station-rs",
   "productName": "Falcon Scale Station",
-  "version": "0.2.18-beta.1",
+  "version": "0.2.19-beta.1",
   "private": true,
   "type": "module",
   "scripts": {
