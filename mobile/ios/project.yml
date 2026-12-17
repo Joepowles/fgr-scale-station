@@ -12,6 +12,11 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1"
+  configs:
+    # Signed for the App Store (TestFlight) straight away: a development
+    # profile needs a registered device, and there are none.
+    Release:
+      CODE_SIGN_IDENTITY: Apple Distribution
 targets:
   FalconScale:
     type: application

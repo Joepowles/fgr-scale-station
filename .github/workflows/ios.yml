@@ -26,6 +26,12 @@ jobs:
       - uses: actions/checkout@v5
       - run: brew install xcodegen
       - run: xcodegen generate
+      # Compiles without signing first, so a code error and a signing error
+      # are told apart.
+      - name: Compile
+        run: |
+          xcodebuild build -project FalconScale.xcodeproj -scheme FalconScale \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet
       - name: The API key, for signing and uploading
         env:
           P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
