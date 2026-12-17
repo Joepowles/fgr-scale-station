@@ -52,6 +52,10 @@ jobs:
             -archivePath "$RUNNER_TEMP/FalconScale.xcarchive" \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- PROVISIONING_PROFILE_SPECIFIER= AD_HOC_CODE_SIGNING_ALLOWED=YES
+      - name: Capabilities on the App IDs
+        run: |
+          python3 -m pip install --quiet --break-system-packages 'pyjwt[crypto]'
+          python3 scripts/capabilities.py "$KEY_PATH" "$KEY_ID" "$ISSUER_ID"
       - name: Upload to TestFlight
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
