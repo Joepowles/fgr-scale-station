@@ -75,5 +75,17 @@ jobs:
             -exportPath "$RUNNER_TEMP/export" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+      - name: What the profiles allow (on failure)
+        if: failure()
+        run: |
+          for f in ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/* ~/Library/MobileDevice/Provisioning\ Profiles/*; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            security cms -D -i "$f" > /tmp/p.plist 2>/dev/null || continue
+            /usr/libexec/PlistBuddy -c 'Print :Name' /tmp/p.plist
+            /usr/libexec/PlistBuddy -c 'Print :Entitlements' /tmp/p.plist
+          done
+          echo "== archive entitlements"
+          codesign -d --entitlements - --xml "$RUNNER_TEMP/FalconScale.xcarchive/Products/Applications/FalconScale.app" 2>/dev/null | plutil -p - || true
       - if: always()
         run: rm -rf "$RUNNER_TEMP/keys"
