@@ -23,8 +23,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // Each upload to Play needs a higher one: CI gives its run number.
-        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toInt() ?: 2
-        versionName = "0.1.1"
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toInt() ?: 3
+        versionName = "0.1.2"
     }
 
     signingConfigs {

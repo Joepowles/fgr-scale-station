@@ -90,7 +90,7 @@ import java.util.Date
 
 private val Green = Color(0xFF34D399)
 private val Amber = Color(0xFFFBBF24)
-private val Muted = Color(0xFF9CA3AF)
+internal val Muted = Color(0xFF9CA3AF)
 
 @Composable
 fun FalconTheme(content: @Composable () -> Unit) {
@@ -110,7 +110,7 @@ fun FalconTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun TopBar(title: String, onBack: (() -> Unit)? = null, action: @Composable () -> Unit = {}) {
+internal fun TopBar(title: String, onBack: (() -> Unit)? = null, action: @Composable () -> Unit = {}) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
@@ -199,7 +199,7 @@ fun HomeScreen(focusCamera: Boolean, onFocusDone: () -> Unit, onSettings: () -> 
 private const val LIVE = "live"
 
 @Composable
-private fun WeightCard(status: org.json.JSONObject?) {
+internal fun WeightCard(status: org.json.JSONObject?) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             if (status == null) {
@@ -304,7 +304,7 @@ fun LiveCamera(access: CameraAccess?, modifier: Modifier) {
 // ---------------------------------------------------------------- Settings
 
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onPair: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onPair: () -> Unit, onDemo: () -> Unit) {
     val context = LocalContext.current
     var choices by remember { mutableStateOf(Store.choices) }
     var style by remember { mutableStateOf(Store.style) }
@@ -408,6 +408,14 @@ fun SettingsScreen(onBack: () -> Unit, onPair: () -> Unit) {
                 color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp),
             )
             HorizontalDivider(Modifier.padding(vertical = 20.dp))
+            OutlinedButton(onClick = onDemo) { Text("Try the demo") }
+            Text(
+                "A pretend truck pulls on, to try the alarm without the office PC.",
+                color = Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp),
+            )
+            TextButton(onClick = {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_URL)))
+            }, modifier = Modifier.padding(top = 12.dp)) { Text("Privacy policy") }
             Text("Falcon Scale ${BuildConfigVersion.name(context)}", color = Muted, style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(32.dp))
         }
@@ -470,7 +478,7 @@ private object BuildConfigVersion {
 // ---------------------------------------------------------------- Pairing
 
 @Composable
-fun PairScreen(link: PairLink?, onDone: () -> Unit, onCancel: () -> Unit) {
+fun PairScreen(link: PairLink?, onDone: () -> Unit, onCancel: () -> Unit, onDemo: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var host by remember { mutableStateOf(link?.hosts?.joinToString(",") ?: "") }
@@ -543,9 +551,12 @@ fun PairScreen(link: PairLink?, onDone: () -> Unit, onCancel: () -> Unit) {
                 }
             }
             error?.let { Text(it, color = Amber) }
+            TextButton(onClick = onDemo, modifier = Modifier.padding(top = 16.dp)) { Text("No PC here? Try the demo") }
         }
     }
 }
+
+const val PRIVACY_URL = "https://github.com/Joepowles/fgr-scale-station/blob/mobile/mobile/PRIVACY.md"
 
 private fun deviceName(context: Context): String =
     Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }

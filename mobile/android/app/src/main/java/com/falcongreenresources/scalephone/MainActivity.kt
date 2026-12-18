@@ -13,7 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-enum class Screen { Home, Settings, Pair }
+enum class Screen { Home, Settings, Pair, Demo }
 
 class MainActivity : ComponentActivity() {
     private var screen by mutableStateOf(Screen.Home)
@@ -40,11 +40,13 @@ class MainActivity : ComponentActivity() {
                         onSettings = { screen = Screen.Settings },
                         onPair = { screen = Screen.Pair },
                     )
-                    Screen.Settings -> SettingsScreen(onBack = { screen = Screen.Home }, onPair = { screen = Screen.Pair })
+                    Screen.Settings -> SettingsScreen(onBack = { screen = Screen.Home }, onPair = { screen = Screen.Pair }, onDemo = { screen = Screen.Demo })
+                    Screen.Demo -> DemoScreen(onBack = { screen = Screen.Home })
                     Screen.Pair -> PairScreen(
                         link = pairLink,
                         onDone = { pairLink = null; screen = Screen.Home },
                         onCancel = { pairLink = null; screen = Screen.Home },
+                        onDemo = { pairLink = null; screen = Screen.Demo },
                     )
                 }
             }
