@@ -22,7 +22,8 @@ android {
         applicationId = "com.falcongreenresources.scalephone"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
+        // Each upload to Play needs a higher one: CI gives its run number.
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toInt() ?: 2
         versionName = "0.1.1"
     }
 
@@ -40,7 +41,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
+            // Not shrunk: an alarm that must go off is not worth a smaller download
+            // and the risk of R8 removing something only a phone in use would find.
+            isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }

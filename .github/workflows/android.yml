@@ -1,8 +1,10 @@
 name: Android app
 
 # Builds and tests the phone app (mobile/android) when it changes, and keeps
-# the APK as an artifact for a week, to install on a phone by hand. Nothing
-# is published.
+# the APK as an artifact for a week, to install on a phone by hand. On pushes
+# it also builds the Play bundle (.aab), signed with the upload key, its
+# version code 100 + the run number, to upload to the Play Console's
+# internal testing. Nothing is published from here.
 on:
   push:
     branches: [mobile]
@@ -29,3 +31,21 @@ jobs:
           name: falcon-scale-android
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 7
+      - name: Play bundle, signed with the upload key
+        if: github.event_name == 'push'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ 100 + github.run_number }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/upload.jks" ./gradlew bundleRelease
+          rm -f "$RUNNER_TEMP/upload.jks"
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@v5
+        with:
+          name: falcon-scale-play-${{ 100 + github.run_number }}
+          path: mobile/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 30
