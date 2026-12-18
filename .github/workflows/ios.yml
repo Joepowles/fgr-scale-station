@@ -6,6 +6,11 @@ name: iPhone app
 #
 # Secrets: APPSTORE_API_KEY_P8 (the .p8 file's text), APPSTORE_KEY_ID,
 # APPSTORE_ISSUER_ID, APPLE_TEAM_ID. The build number is the run number.
+#
+# Until Apple grants Local Push Connectivity, the build leaves the alert
+# extension out (weight and camera only). Once granted, set the repository
+# variable LOCAL_PUSH to on (Settings > Secrets and variables > Actions >
+# Variables) and run this again.
 on:
   push:
     branches: [mobile]
@@ -25,6 +30,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: brew install xcodegen
+      - name: Without the alert extension, until Apple grants Local Push
+        if: vars.LOCAL_PUSH != 'on'
+        run: |
+          python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 scripts/without_local_push.py
       - run: xcodegen generate
       # Compiles without signing first, so a code error and a signing error
       # are told apart.

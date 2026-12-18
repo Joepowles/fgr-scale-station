@@ -54,7 +54,9 @@ struct HomeView: View {
     private var watchingRow: some View {
         HStack(spacing: 8) {
             Circle().fill(model.watching ? green : .orange).frame(width: 10, height: 10)
-            Text(model.watching
+            Text(!model.localPush
+                 ? "This test build has no alerts in the pocket yet: open the app to see the scale"
+                 : model.watching
                  ? "Watching the scale on \(officeSSIDs.joined(separator: " or "))"
                  : model.pcs.isEmpty ? "Not paired with a PC yet"
                  : "Not watching: alerts come only on \(officeSSIDs.joined(separator: " or "))")

@@ -53,8 +53,13 @@ final class AppModel: ObservableObject {
         save()
     }
 
+    /// False in a build without the alert extension, made while Apple has yet
+    /// to grant Local Push Connectivity: the weight and camera work, no pocket alerts.
+    let localPush = Bundle.main.object(forInfoDictionaryKey: "FalconLocalPush") as? Bool ?? false
+
     /// Hands the PCs and choices to iOS, for the extension to run on the office Wi-Fi.
     func configurePush() {
+        guard localPush else { return }
         NEAppPushManager.loadAllFromPreferences { [weak self] managers, error in
             Task { @MainActor in
                 guard let self else { return }

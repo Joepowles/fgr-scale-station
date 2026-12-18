@@ -37,6 +37,9 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false
+        # Off in builds made before Apple grants Local Push Connectivity
+        # (scripts/without_local_push.py): no alert extension, no alerts in the pocket.
+        FalconLocalPush: true
         NSCameraUsageDescription: To scan the QR code on the PC's Phones tab when pairing.
         NSLocalNetworkUsageDescription: To reach the PC running Falcon Scale Station on the office network, for the scale's alerts, weight and camera.
         NSAppTransportSecurity:
