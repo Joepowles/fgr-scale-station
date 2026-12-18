@@ -2,20 +2,10 @@
 
 Newest first. The app shows this file on the Updates tab of its settings.
 
-## 0.2.19-beta.3
+## 0.2.19
 
-- Phones: a truck alert on the phone now updates to the truck's weight once it settles on the scale, with a fresh camera picture, instead of only saying the weight as it first rolled on. The update is silent: the phone doesn't buzz again.
-
-## 0.2.19-beta.2
-
-- Phones: the iPhone app can show the scale's weight while it's open (the PC answers paired phones with the weight on request).
-
-## 0.2.19-beta.1
-
-- Phones: a new Falcon Scale phone app (Android first) buzzes the moment a truck pulls onto the scale, with its own buzz and sound, and shows the camera picture. Turn it on under Settings → Phones → "Let phones connect", then "Add a phone" and scan the QR code with the app. Phones only connect while they are on this PC's network.
-- Phones get the camera picture and the live camera from this PC (port 47953, only for paired phones). Allow the app through the Windows firewall when asked.
-- A phone in someone's pocket is sent only its alerts and an occasional check-in, not the weight every second, to save its battery.
-- Includes 0.2.18.
+- Phones: a new Falcon Scale phone app buzzes the moment a truck pulls onto the scale, with its own loud buzz and sound you can't miss, then updates to the truck's weight once it settles, with the camera picture. Open the app to see the live weight and camera. Turn it on under Settings → Phones → "Let phones connect", then "Add a phone" and scan the QR code with the app. Allow the app through the Windows firewall when asked. Phones only connect while they are on this PC's network.
+- Phones are off until you turn them on: nothing changes on a PC that doesn't use them.
 
 ## 0.2.18
 
