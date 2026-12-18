@@ -35,6 +35,8 @@ interface LinkHost {
     fun welcomed(pc: Pc, name: String, hosts: List<String>, host: String, pictures: Int?)
     fun status(status: JSONObject?)
     fun alert(pc: Pc, pcName: String, alert: JSONObject, at: Long)
+    /** The truck of the alert given at [alertAt] has settled: [message] is its weight now. */
+    fun update(pc: Pc, alertAt: Long, message: String) {}
     /** The PC no longer knows this phone. */
     fun refused(pc: Pc, message: String)
     /** The PC last connected to, tried first next time. */
@@ -180,6 +182,15 @@ class Link(private val host: LinkHost) {
                         if (seen.add("${pc.token}/$id/$at")) {
                             while (seen.size > 200) seen.remove(seen.first())
                             message.optJSONObject("alert")?.let { host.alert(pc, pc.name, it, at) }
+                        }
+                    }
+                    "update" -> {
+                        val id = message.optLong("id")
+                        out.send(JSONObject().put("type", "ack").put("id", id).toString())
+                        val at = message.optLong("at")
+                        if (seen.add("${pc.token}/$id/$at")) {
+                            while (seen.size > 200) seen.remove(seen.first())
+                            host.update(pc, message.optLong("alertAt"), message.optString("message"))
                         }
                     }
                     "error" -> {

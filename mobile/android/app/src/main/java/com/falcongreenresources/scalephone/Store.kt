@@ -165,6 +165,10 @@ object Store {
     fun setPicture(at: Long, path: String) =
         saveReceived(_received.value.map { if (it.at == at && it.picture == null) it.copy(picture = path) else it })
 
+    /** The alert given at [at], its truck weighed: the weight it settled at, and a picture of it. */
+    fun weighed(at: Long, message: String, picture: String?) =
+        saveReceived(_received.value.map { if (it.at == at) it.copy(message = message, picture = picture ?: it.picture) else it })
+
     fun clearReceived() {
         dir.listFiles()?.forEach { it.delete() }
         saveReceived(emptyList())

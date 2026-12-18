@@ -105,6 +105,8 @@ private class FakeHost(val pc: Pc) : LinkHost {
     override fun status(status: JSONObject?) { statuses.put(status?.toString() ?: "null") }
     val alerts = LinkedBlockingQueue<JSONObject>()
     override fun alert(pc: Pc, pcName: String, alert: JSONObject, at: Long) { alerts.put(alert) }
+    val updates = LinkedBlockingQueue<Pair<Long, String>>()
+    override fun update(pc: Pc, alertAt: Long, message: String) { updates.put(alertAt to message) }
     val refusals = CompletableDeferred<String>()
     override fun refused(pc: Pc, message: String) { refusals.complete(message) }
 }
@@ -142,6 +144,15 @@ class LinkTest {
             pc.say(alert)
             assertEquals(7, pc.next("ack").getInt("id"))
             assertNull(host.alerts.poll(300, TimeUnit.MILLISECONDS))
+
+            // The truck settles: the alert gets its weight, once, acked by the update's own id.
+            val update = """{"type":"update","id":8,"at":1700000030000,"alert":7,"alertAt":1700000000000,"message":"72,340 lb weighed"}"""
+            pc.say(update)
+            assertEquals(8, pc.next("ack").getInt("id"))
+            assertEquals(1700000000000L to "72,340 lb weighed", host.updates.poll(5, TimeUnit.SECONDS))
+            pc.say(update)
+            assertEquals(8, pc.next("ack").getInt("id"))
+            assertNull(host.updates.poll(300, TimeUnit.MILLISECONDS))
 
             // Off screen: the PC is told to stop sending the weight.
             host.visible.value = false

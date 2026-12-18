@@ -78,6 +78,14 @@ object Notifier {
         context.getSystemService(NotificationManager::class.java).notify(id, build(context, r, id, picture))
     }
 
+    /** Rewrites alert [id] in place, quietly, if it is still in the shade: a notification swiped away stays away. */
+    fun rewrite(context: Context, r: Received, id: Int, picture: Bitmap?): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.activeNotifications.none { it.id == id }) return false
+        manager.notify(id, build(context, r, id, picture))
+        return true
+    }
+
     private fun build(context: Context, r: Received, id: Int, picture: Bitmap?): Notification {
         val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(r.at))
         val b = Notification.Builder(context, if (r.loud) CHANNEL_TRUCKS else CHANNEL_OTHER)

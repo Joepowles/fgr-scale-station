@@ -294,7 +294,7 @@ fn plate_key(text: &str) -> String {
     text.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-fn fmt_weight(weight: f64, unit: &str) -> String {
+pub fn fmt_weight(weight: f64, unit: &str) -> String {
     let rounded = weight.round() as i64;
     let digits = rounded.abs().to_string();
     let mut grouped = String::new();

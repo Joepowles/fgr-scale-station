@@ -30,11 +30,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: brew install xcodegen
-      - name: Without the alert extension, until Apple grants Local Push
-        if: vars.LOCAL_PUSH != 'on'
-        run: |
-          python3 -m pip install --quiet --break-system-packages pyyaml
-          python3 scripts/without_local_push.py
       - run: xcodegen generate
       # Compiles without signing first, so a code error and a signing error
       # are told apart.
@@ -42,6 +37,13 @@ jobs:
         run: |
           xcodebuild build -project FalconScale.xcodeproj -scheme FalconScale \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet
+      # After the compile, so the extension's code is checked all the same.
+      - name: Without the alert extension, until Apple grants Local Push
+        if: vars.LOCAL_PUSH != 'on'
+        run: |
+          python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 scripts/without_local_push.py
+          xcodegen generate
       - name: The API key, for signing and uploading
         env:
           P8: ${{ secrets.APPSTORE_API_KEY_P8 }}

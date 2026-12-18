@@ -146,12 +146,45 @@ class WatchService : Service(), LinkHost {
         if (r.loud && !stale) Alarm.ring(this)
         Store.addReceived(r)
         val id = Notifier.alert(this, r)
+        synchronized(shown) {
+            shown[r.at] = id to r
+            while (shown.size > 20) shown.remove(shown.keys.first())
+        }
         val access = Live.camera.value ?: return
         scope.launch(Dispatchers.IO) {
             val jpeg = fetchSnapshot(access) ?: return@launch
             val file = Store.pictureFile(r.at)
             runCatching { file.writeBytes(jpeg) }.onSuccess { Store.setPicture(r.at, file.path) }
+            // Weighed already (a slow picture): that notification is the newer one.
+            if (synchronized(shown) { shown[r.at]?.second?.message } != r.message) return@launch
             decodeJpeg(jpeg)?.let { Notifier.withPicture(this@WatchService, r, id, it) }
+        }
+    }
+
+    /** Truck alerts shown, by when they went off: the notification, to rewrite with the weight. */
+    private val shown = LinkedHashMap<Long, Pair<Int, Received>>()
+
+    override fun update(pc: Pc, alertAt: Long, message: String) {
+        val (id, alerted) = synchronized(shown) { shown[alertAt] } ?: run {
+            // Shown before the app restarted: the list on the home screen still gets the weight.
+            Store.weighed(alertAt, message, null)
+            return
+        }
+        val r = alerted.copy(message = message)
+        synchronized(shown) { shown[alertAt] = id to r }
+        Store.weighed(alertAt, message, null)
+        // The truck has stopped: a better picture of it than the one as it rolled on.
+        scope.launch(Dispatchers.IO) {
+            val jpeg = Live.camera.value?.let { fetchSnapshot(it) }
+            val picture = jpeg?.let { decodeJpeg(it) }
+            if (jpeg != null) {
+                val file = Store.pictureFile(System.currentTimeMillis())
+                runCatching { file.writeBytes(jpeg) }.onSuccess { Store.weighed(alertAt, message, file.path) }
+            }
+            val fallback = Store.received.value.firstOrNull { it.at == alertAt }?.picture?.let { p ->
+                runCatching { java.io.File(p).readBytes() }.getOrNull()?.let { decodeJpeg(it) }
+            }
+            Notifier.rewrite(this@WatchService, r, id, picture ?: fallback)
         }
     }
 

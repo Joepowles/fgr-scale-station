@@ -2,6 +2,10 @@
 
 Newest first. The app shows this file on the Updates tab of its settings.
 
+## 0.2.19-beta.3
+
+- Phones: a truck alert on the phone now updates to the truck's weight once it settles on the scale, with a fresh camera picture, instead of only saying the weight as it first rolled on. The update is silent: the phone doesn't buzz again.
+
 ## 0.2.19-beta.2
 
 - Phones: the iPhone app can show the scale's weight while it's open (the PC answers paired phones with the weight on request).

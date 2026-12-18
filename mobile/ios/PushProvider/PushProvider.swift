@@ -23,6 +23,8 @@ final class PushProvider: NEAppPushProvider {
     /// Alerts already given, so one sent again (its ack was lost) is not given twice.
     private var seen: [String] = []
     private var lastPcName = ""
+    /// What each truck alert says now, by notification id: its weight once weighed.
+    private var bodies: [String: String] = [:]
 
     /// The PC sends at least every 15 s; quiet longer than this, it is gone.
     private let silentLimit: TimeInterval = 40
@@ -153,6 +155,16 @@ final class PushProvider: NEAppPushProvider {
                 if seen.count > 200 { seen.removeFirst(seen.count - 200) }
                 give(alert, at: at, pcName: lastPcName.isEmpty ? pc.name : lastPcName, pc: pc)
             }
+        case "update":
+            let id = (message["id"] as? NSNumber)?.int64Value ?? 0
+            connection?.send(["type": "ack", "id": id])
+            let at = (message["at"] as? NSNumber)?.int64Value ?? 0
+            let key = "\(pc.token)/\(id)/\(at)"
+            if !seen.contains(key), let alertAt = (message["alertAt"] as? NSNumber)?.doubleValue {
+                seen.append(key)
+                if seen.count > 200 { seen.removeFirst(seen.count - 200) }
+                weighed(alertAt: alertAt, message: message["message"] as? String ?? "", pcName: lastPcName.isEmpty ? pc.name : lastPcName, pc: pc)
+            }
         case "error":
             let said = (message["message"] as? String) ?? ""
             if said.localizedCaseInsensitiveContains("not paired") {
@@ -180,6 +192,8 @@ final class PushProvider: NEAppPushProvider {
         let stale = Date().timeIntervalSince1970 - at / 1000 > staleAfter
         let id = "alert-\(Int64(at))"
         let sound = loud && !stale ? toneSound() : (stale ? nil : UNNotificationSound.default)
+        bodies[id] = body
+        if bodies.count > 20 { bodies.removeValue(forKey: bodies.keys.sorted().first!) }
         post(id: id, title: title, body: body, loud: loud && !stale, sound: sound)
 
         // The camera's picture, a moment later, in the same notification.
@@ -187,11 +201,39 @@ final class PushProvider: NEAppPushProvider {
             let host = connectedHost
             fetchSnapshot(host: host, port: port, token: pc.token) { [weak self] file in
                 guard let self, let file else { return }
-                self.post(id: id, title: title, body: body, loud: false, sound: nil, picture: file)
+                self.queue.async {
+                    // Weighed meanwhile: that one, with its own picture, is newer.
+                    guard self.bodies[id] == body else { return }
+                    self.post(id: id, title: title, body: body, loud: false, sound: nil, picture: file)
+                }
             }
         }
         if loud && !stale && settings.style.repeatUntilSeen {
             remind(id: id, title: title, body: body, round: 1)
+        }
+    }
+
+    /// The truck of the alert given at `alertAt` has settled: the notification,
+    /// if still there, says its weight now, with a picture of it stopped. Quietly.
+    private func weighed(alertAt: Double, message: String, pcName: String, pc: Pc) {
+        let id = "alert-\(Int64(alertAt))"
+        let time = DateFormatter.localizedString(from: Date(timeIntervalSince1970: alertAt / 1000), dateStyle: .none, timeStyle: .short)
+        let body = "\(message) · \(pcName) · \(time)"
+        bodies[id] = body
+        let host = connectedHost
+        let port = picturePort
+        UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
+            guard let self, let still = delivered.first(where: { $0.request.identifier == id }) else { return }
+            let title = still.request.content.title
+            self.post(id: id, title: title, body: body, loud: false, sound: nil)
+            guard let port else { return }
+            self.fetchSnapshot(host: host, port: port, token: pc.token) { file in
+                guard let file else { return }
+                self.queue.async {
+                    guard self.bodies[id] == body else { return }
+                    self.post(id: id, title: title, body: body, loud: false, sound: nil, picture: file)
+                }
+            }
         }
     }
 

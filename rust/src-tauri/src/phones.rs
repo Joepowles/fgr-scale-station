@@ -23,6 +23,13 @@
 //!                 "hosts":["192.168.1.20"],"pictures":47953,"status":…}
 //!                {"type":"status","status":…}        null: no scale set up
 //!                {"type":"alert","id":17,"at":…,"alert":{…}}
+//!                {"type":"update","id":18,"at":…,"alert":17,"alertAt":…,
+//!                 "message":"72,340 lb weighed"}
+//!                                                    the truck that set off
+//!                                                    alert 17 (a weightAbove
+//!                                                    rule) has settled: its
+//!                                                    weight now; acked like
+//!                                                    an alert, by its own id
 //!                {"type":"pong"}
 //!                {"type":"error","message":"…"}      and it hangs up
 //!
@@ -62,7 +69,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
-use crate::alerts::{AlertSettings, Engine, Input, Quiet};
+use crate::alerts::{fmt_weight, kind, AlertSettings, Engine, Input, Quiet};
 
 pub const PHONE_PORT: u16 = 47952;
 /// Pictures for the phones, over HTTP, on the port after PHONE_PORT.
@@ -163,6 +170,19 @@ struct Unacked {
     line: String,
 }
 
+impl Session {
+    /// To the phone now if it is connected, and again when it is back until it acks.
+    fn send(&mut self, id: u64, at: i64, line: String) {
+        if let Some((_, tx)) = &self.link {
+            let _ = tx.try_send(line.clone());
+        }
+        self.unacked.push_back(Unacked { id, at, line });
+        while self.unacked.len() > ALERTS_KEPT {
+            self.unacked.pop_front();
+        }
+    }
+}
+
 /// A phone that is connected, or was within ALERT_KEPT_MS.
 struct Session {
     engine: Engine,
@@ -173,6 +193,9 @@ struct Session {
     /// Whether the phone wants the scale's statuses (its app is on screen).
     statuses: Arc<AtomicBool>,
     last_seen_at: i64,
+    /// The truck alert (weightAbove) for the truck on the scale now: its id
+    /// and time, for the weight it settles at to update it. Gone once it clears.
+    arrival: Option<(u64, i64)>,
 }
 
 struct Inner {
@@ -469,6 +492,7 @@ impl Hub {
             link: None,
             statuses: statuses.clone(),
             last_seen_at: now,
+            arrival: None,
         });
         session.statuses = statuses;
         session.alerts = alerts;
@@ -525,14 +549,24 @@ impl Hub {
             let quiet = (self.hooks.quiet)(&session.alerts.quiet);
             for fired in session.engine.handle(&session.alerts, input, now, quiet) {
                 *next_alert += 1;
-                let line = line(json!({ "type": "alert", "id": *next_alert, "at": now, "alert": fired }));
-                if let Some((_, tx)) = &session.link {
-                    let _ = tx.try_send(line.clone());
+                let arrival = session.alerts.rules.iter().any(|r| r.id == fired.rule_id && r.kind == kind::WEIGHT_ABOVE);
+                if arrival {
+                    session.arrival = Some((*next_alert, now));
                 }
-                session.unacked.push_back(Unacked { id: *next_alert, at: now, line });
-                while session.unacked.len() > ALERTS_KEPT {
-                    session.unacked.pop_front();
+                session.send(*next_alert, now, line(json!({ "type": "alert", "id": *next_alert, "at": now, "alert": fired })));
+            }
+            match input {
+                // The truck alert said the weight as it rolled on; this is what it weighs.
+                Input::Weighed { weight, unit } => {
+                    if let Some((alert, alert_at)) = session.arrival {
+                        *next_alert += 1;
+                        let message = format!("{} weighed", fmt_weight(*weight, unit));
+                        let update = json!({ "type": "update", "id": *next_alert, "at": now, "alert": alert, "alertAt": alert_at, "message": message });
+                        session.send(*next_alert, now, line(update));
+                    }
                 }
+                Input::Cleared => session.arrival = None,
+                _ => {}
             }
         }
     }
@@ -950,6 +984,23 @@ mod tests {
         phone.say(json!({ "type": "ack", "id": alert["id"] })).await;
         phone.say(json!({ "type": "ping" })).await;
         // Nothing more while it stays on: the pong is next.
+        assert_eq!(any_next(&mut phone).await["type"], "pong");
+
+        // It settles: the same alert is updated with what the truck weighs.
+        hub.feed(&Input::Weighed { weight: 72_340.0, unit: "lb".into() }, now_ms());
+        let update = any_next(&mut phone).await;
+        assert_eq!(update["type"], "update");
+        assert_eq!(update["alert"], alert["id"]);
+        assert_eq!(update["alertAt"], alert["at"]);
+        assert_eq!(update["message"], "72,340 lb weighed");
+        assert_ne!(update["id"], alert["id"]);
+        phone.say(json!({ "type": "ack", "id": update["id"] })).await;
+
+        // Gone, then the next truck weighed without an alert of its own (still
+        // in its cooldown, say): nothing to update.
+        hub.feed(&Input::Cleared, now_ms());
+        hub.feed(&Input::Weighed { weight: 40_000.0, unit: "lb".into() }, now_ms());
+        phone.say(json!({ "type": "ping" })).await;
         assert_eq!(any_next(&mut phone).await["type"], "pong");
         hub.stop();
     }
