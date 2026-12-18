@@ -71,6 +71,9 @@ fn base_defaults() -> Value {
             "saveLog": true,
             "photoQuality": 85
         },
+        "phones": {
+            "enabled": false
+        },
         "window": {
             "fullscreen": false,
             "alwaysOnTop": false,
@@ -203,7 +206,7 @@ impl SettingsStore {
 }
 
 /// Written beside and renamed over, so a crash mid-write leaves the old file.
-fn write_atomic(file: &Path, value: &Value) -> std::io::Result<()> {
+pub(crate) fn write_atomic(file: &Path, value: &Value) -> std::io::Result<()> {
     let tmp = file.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
     fs::rename(tmp, file)

@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "falcon-scale-station"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "ab_glyph",
  "axum",
@@ -1351,9 +1351,11 @@ dependencies = [
  "chrono",
  "fastrand",
  "futures-util",
+ "getrandom 0.3.4",
  "if-addrs",
  "image",
  "imageproc",
+ "qrcode",
  "regex",
  "reqwest",
  "serde",
@@ -3756,6 +3758,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

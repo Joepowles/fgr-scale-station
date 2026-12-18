@@ -1,6 +1,6 @@
 [package]
 name = "falcon-scale-station"
-version = "0.2.18"
+version = "0.2.19"
 description = "Falcon Scale Station, with the main process in Rust"
 authors = ["Falcon Green Resources"]
 edition = "2021"
@@ -41,6 +41,8 @@ tauri-plugin-autostart = "2.7.0"
 tauri-plugin-clipboard-manager = "2.4.2"
 sha2 = "0.11.1"
 tauri-plugin-notification = "2.7.0"
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+getrandom = "0.3"
 
 [profile.release]
 codegen-units = 1

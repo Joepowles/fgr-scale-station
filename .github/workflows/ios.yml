@@ -1,0 +1,103 @@
+name: iPhone app
+
+# Builds the phone app (mobile/ios) on a Mac, signs it with the App Store
+# Connect API key (Xcode makes or reuses the certificates and profiles), and
+# uploads it to TestFlight, where it shows up to install a few minutes later.
+#
+# Secrets: APPSTORE_API_KEY_P8 (the .p8 file's text), APPSTORE_KEY_ID,
+# APPSTORE_ISSUER_ID, APPLE_TEAM_ID. The build number is the run number.
+#
+# Until Apple grants Local Push Connectivity, the build leaves the alert
+# extension out (weight and camera only). Once granted, set the repository
+# variable LOCAL_PUSH to on (Settings > Secrets and variables > Actions >
+# Variables) and run this again.
+on:
+  push:
+    branches: [mobile]
+    paths: ['mobile/ios/**', '.github/workflows/ios.yml']
+  workflow_dispatch:
+
+jobs:
+  testflight:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: mobile/ios
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+      ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      # Compiles without signing first, so a code error and a signing error
+      # are told apart.
+      - name: Compile
+        run: |
+          xcodebuild build -project FalconScale.xcodeproj -scheme FalconScale \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet
+      # After the compile, so the extension's code is checked all the same.
+      - name: Without the alert extension, until Apple grants Local Push
+        if: vars.LOCAL_PUSH != 'on'
+        run: |
+          python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 scripts/without_local_push.py
+          xcodegen generate
+      - name: The API key, for signing and uploading
+        env:
+          P8: ${{ secrets.APPSTORE_API_KEY_P8 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s\n' "$P8" > "$RUNNER_TEMP/keys/AuthKey_$KEY_ID.p8"
+          echo "KEY_PATH=$RUNNER_TEMP/keys/AuthKey_$KEY_ID.p8" >> "$GITHUB_ENV"
+      # Archived signed only locally, its entitlements in it: automatic signing
+      # would want a development profile, which needs a registered device.
+      # The export below signs it for the App Store with Apple's cloud-managed
+      # certificate and App Store profiles, which need none.
+      - name: Archive
+        run: |
+          xcodebuild -version
+          xcodebuild archive \
+            -project FalconScale.xcodeproj -scheme FalconScale -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/FalconScale.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- PROVISIONING_PROFILE_SPECIFIER= AD_HOC_CODE_SIGNING_ALLOWED=YES
+      - name: Capabilities on the App IDs
+        run: |
+          python3 -m pip install --quiet --break-system-packages 'pyjwt[crypto]'
+          python3 scripts/capabilities.py "$KEY_PATH" "$KEY_ID" "$ISSUER_ID"
+      - name: Upload to TestFlight
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/FalconScale.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+      - name: What the profiles allow (on failure)
+        if: failure()
+        run: |
+          for f in ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/* ~/Library/MobileDevice/Provisioning\ Profiles/*; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            security cms -D -i "$f" > /tmp/p.plist 2>/dev/null || continue
+            /usr/libexec/PlistBuddy -c 'Print :Name' /tmp/p.plist
+            /usr/libexec/PlistBuddy -c 'Print :Entitlements' /tmp/p.plist
+          done
+          echo "== archive entitlements"
+          codesign -d --entitlements - --xml "$RUNNER_TEMP/FalconScale.xcarchive/Products/Applications/FalconScale.app" 2>/dev/null | plutil -p - || true
+      - if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"

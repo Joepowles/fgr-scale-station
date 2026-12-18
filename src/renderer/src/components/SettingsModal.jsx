@@ -6,6 +6,7 @@ import HistoryTab from './HistoryTab';
 import ChangelogTab from './ChangelogTab';
 import SupportTab from './SupportTab';
 import AlertsTab from './AlertsTab';
+import PhonesTab from './PhonesTab';
 import { btnPrimary, btn } from '../lib';
 
 const TABS = [
@@ -15,6 +16,7 @@ const TABS = [
   { key: 'history', label: 'History' },
   // The Rust app's; shown when the settings have an alerts section.
   { key: 'alerts', label: 'Alerts', when: (d) => !!d.alerts && !!window.station.alerts },
+  { key: 'phones', label: 'Phones', when: (d) => !!d.phones && !!window.station.phones },
   { key: 'changelog', label: 'Updates' },
   { key: 'support', label: 'Bug report' }
 ];
@@ -67,6 +69,7 @@ export default function SettingsModal({ settings, info, onSaved, onClose }) {
           {tab === 'scale' && <ScaleTab draft={draft} patch={patch} info={info} />}
           {tab === 'history' && <HistoryTab draft={draft} patch={patch} info={info} />}
           {tab === 'alerts' && <AlertsTab draft={draft} patch={patch} />}
+          {tab === 'phones' && <PhonesTab draft={draft} patch={patch} />}
           {tab === 'changelog' && <ChangelogTab draft={draft} patch={patch} info={info} />}
           {tab === 'support' && <SupportTab draft={draft} patch={patch} info={info} />}
         </div>
