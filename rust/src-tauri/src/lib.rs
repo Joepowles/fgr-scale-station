@@ -805,6 +805,11 @@ fn phones_list(state: State<AppState>) -> Value {
 }
 
 #[tauri::command]
+fn phones_app_steps() -> Vec<phones::AppStep> {
+    phones::app_steps()
+}
+
+#[tauri::command]
 fn phones_pair_start(state: State<AppState>) -> Result<phones::Pairing, String> {
     state.phones.pair_start()
 }
@@ -988,6 +993,7 @@ pub fn run() {
             alerts_choose_sound,
             phones_list,
             phones_pair_start,
+            phones_app_steps,
             phones_pair_cancel,
             phones_remove
         ])

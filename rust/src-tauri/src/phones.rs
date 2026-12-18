@@ -142,6 +142,34 @@ pub struct Phone {
     pub last_seen_at: Option<i64>,
 }
 
+/// Where staff get the phone app while it is in testing: each store lets in
+/// only its testers, so each step is a link to scan with the phone's camera.
+const APP_STEPS: &[(&str, &str, &str)] = &[
+    ("android", "Join the testers' group with the Google account on the phone", "https://groups.google.com/g/falcon-scale-testers"),
+    ("android", "Then join the test and install from the Play Store", PLAY_TEST_URL),
+    ("ios", "Join the test in TestFlight (install TestFlight first if asked)", TESTFLIGHT_URL),
+];
+const PLAY_TEST_URL: &str = "https://play.google.com/apps/testing/com.falcongreenresources.scalephone";
+const TESTFLIGHT_URL: &str = "https://testflight.apple.com/join/XUthpKRE";
+
+/// One step to get the phone app: what to do, and its link as a QR code.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppStep {
+    pub platform: &'static str,
+    pub text: &'static str,
+    pub url: &'static str,
+    pub svg: String,
+}
+
+/// The steps to get the phone app, the stores' that are set up.
+pub fn app_steps() -> Vec<AppStep> {
+    APP_STEPS
+        .iter()
+        .filter(|(_, _, url)| !url.is_empty())
+        .map(|&(platform, text, url)| AppStep { platform, text, url, svg: qr_svg(url) })
+        .collect()
+}
+
 /// The code on show for pairing, and what the phone needs to find this PC.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1033,6 +1061,13 @@ mod tests {
         assert!(alerts_from(None).rules.is_empty());
         assert!(alerts_from(Some(&json!({ "enabled": true }))).rules.is_empty());
         assert_eq!(alerts_from(Some(&overweight())).rules.len(), 1);
+    }
+
+    #[test]
+    fn the_steps_to_get_the_app_are_qr_codes_of_their_links() {
+        let steps = app_steps();
+        assert!(steps.iter().any(|s| s.platform == "android"));
+        assert!(steps.iter().all(|s| s.url.starts_with("https://") && s.svg.starts_with("<?xml")));
     }
 
     #[test]

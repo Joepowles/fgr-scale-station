@@ -10,10 +10,13 @@ export default function PhonesTab({ draft, patch }) {
   const [pairing, setPairing] = useState(null);
   const [error, setError] = useState('');
   const [, setNow] = useState(Date.now());
+  const [steps, setSteps] = useState([]);
+  const [showGet, setShowGet] = useState(false);
 
   useEffect(() => {
     const refresh = () => window.station.phones.list().then(setList);
     refresh();
+    window.station.phones.appSteps?.().then(setSteps).catch(() => {});
     const off = window.station.phones.onChanged(refresh);
     // For "seen 2 min ago" and the code's countdown.
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -53,6 +56,39 @@ export default function PhonesTab({ draft, patch }) {
           ? <>Listening for phones on port <span className="mono">{list.listening}</span>.</>
           : p.enabled ? 'Save to start listening for phones.' : 'Phones cannot connect to this PC.'}
       </p>
+
+      {steps.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold">Get the phone app</h3>
+              <p className="text-xs text-gray-400">Scan these with the phone's camera. While the app is being tested, each person joins the test first.</p>
+            </div>
+            <button type="button" onClick={() => setShowGet(!showGet)} className={btn}>{showGet ? 'Hide' : '📲 Show QR codes'}</button>
+          </div>
+          {showGet && ['android', 'ios'].map((platform) => {
+            const mine = steps.filter((st) => st.platform === platform);
+            return (
+              <div key={platform} className="rounded-md border border-gray-700 p-3 space-y-2">
+                <h4 className="text-sm font-semibold">{platform === 'ios' ? 'iPhone' : 'Android'}</h4>
+                {mine.length === 0
+                  ? <p className="text-xs text-gray-500">Not ready yet.</p>
+                  : (
+                    <div className="flex flex-wrap gap-5">
+                      {mine.map((st, i) => (
+                        <div key={st.url} className="w-[180px] space-y-1">
+                          <div className="bg-white rounded-md p-1 w-[180px] h-[180px] [&>svg]:w-full [&>svg]:h-full" dangerouslySetInnerHTML={{ __html: st.svg }} />
+                          <p className="text-xs text-gray-300">{mine.length > 1 ? `${i + 1}. ` : ''}{st.text}</p>
+                          <p className="text-[10px] text-gray-500 mono break-all select-text">{st.url}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+              </div>
+            );
+          })}
+        </section>
+      )}
 
       <section className="space-y-3">
         <div className="flex items-center justify-between">
